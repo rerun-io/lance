@@ -30,7 +30,7 @@ use datafusion::{
 use datafusion_common::config::ConfigNonZeroUsize;
 use futures::StreamExt;
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
-use tracing::Span;
+use tracing::{Span, instrument};
 
 pub use lance_datafusion_exec::exec::{
     DefaultTargetPartitions, ExecutionDiagnostics, ExecutionDiagnosticsCallback, ExecutionMetric,
@@ -258,6 +258,7 @@ fn get_task_context(
 /// which has Lance's functions registered.
 ///
 /// See [`execute_plan_with_context`] for how partitions and metrics are handled.
+#[instrument(level = "debug", skip_all)]
 pub fn execute_plan(
     plan: Arc<dyn ExecutionPlan>,
     options: LanceExecutionOptions,
@@ -308,6 +309,7 @@ pub fn execute_plan_with_session_diagnostics(
     execute_plan_with_diagnostics(plan, options, context, callback)
 }
 
+#[instrument(level = "debug", skip_all)]
 pub async fn analyze_plan(
     plan: Arc<dyn ExecutionPlan>,
     options: LanceExecutionOptions,

@@ -679,7 +679,7 @@ impl FilteredReadStream {
                         )
                         .in_current_span(),
                     )
-                    .map(|thread_result| thread_result.unwrap())
+                    .map(|thread_result| thread_result?)
                 }
             })
             .buffered(fragment_readahead);
