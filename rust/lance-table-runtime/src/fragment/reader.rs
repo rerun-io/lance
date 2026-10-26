@@ -665,6 +665,36 @@ impl FragmentReader {
         .await
     }
 
+    /// The physical rows of the field with `field_id` that may hold any of `values`, as sorted,
+    /// non-overlapping ranges.
+    ///
+    /// `None` when the field can't be checked; see
+    /// [`lance_file::reader::ProjectedFileReader::rows_that_may_contain_any`].
+    pub async fn rows_that_may_contain_any(
+        &self,
+        field_id: i32,
+        values: &[&[u8]],
+    ) -> Result<Option<Vec<Range<u64>>>> {
+        // The base file's dictionaries don't list values that a data overlay substitutes.
+        if self
+            .fragment
+            .metadata
+            .overlays
+            .iter()
+            .any(|overlay| overlay.data_file.fields.contains(&field_id))
+        {
+            return Ok(None);
+        }
+        let Some(reader) = self
+            .readers
+            .iter()
+            .find(|reader| reader.projection().field_by_id(field_id).is_some())
+        else {
+            return Ok(None);
+        };
+        reader.rows_that_may_contain_any(field_id, values).await
+    }
+
     // This method is a clone of new_read_impl but returns tasks instead of batches
     //
     // It also only supports v2 files

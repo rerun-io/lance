@@ -23,7 +23,9 @@ use crate::compression::{
     DecompressionStrategy, FixedPerValueDecompressor, VariablePerValueDecompressor,
 };
 use crate::data::{BlockInfo, DataBlockBuilder, FixedWidthDataBlock, VariableWidthBlock};
-use crate::decoder::{DecodePageTask, DecodedPage, ListReadMode, StructuralPageDecoder};
+use crate::decoder::{
+    BinaryPruneFilter, DecodePageTask, DecodedPage, ListReadMode, StructuralPageDecoder,
+};
 use crate::encodings::logical::primitive::fullzip::PerValueDataBlock;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{
@@ -629,6 +631,14 @@ impl CachedPageData for FullZipCacheableState {
 }
 
 impl StructuralPageScheduler for FullZipScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        true
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        false
+    }
+
     fn set_cache(&mut self, cache: Arc<LanceCache>) {
         self.structural_cache = self.structural_projection.is_some().then_some(cache);
     }

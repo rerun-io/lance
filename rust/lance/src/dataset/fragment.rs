@@ -1642,6 +1642,70 @@ pub(crate) mod tests {
 
         #[rstest]
         #[tokio::test]
+        async fn test_rows_that_may_contain_any(
+            #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
+        ) {
+            use arrow_array::StringArray;
+
+            // One fragment whose string columns each hold a single value, so each is one
+            // dictionary-encoded page in 2.1.
+            let num_rows = 200;
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Utf8, true),
+                ArrowField::new("name", DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["seg-a"; num_rows])),
+                    Arc::new(StringArray::from(vec!["n-a"; num_rows])),
+                ],
+            )
+            .unwrap();
+            let write_params = WriteParams {
+                data_storage_version: Some(version),
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            let dataset = Dataset::write(reader, "memory://", Some(write_params))
+                .await
+                .unwrap();
+
+            let rows = async |dataset: &Dataset, field_id: i32, value: &str| {
+                let fragment = dataset.get_fragment(0).unwrap();
+                fragment
+                    .open(dataset.schema(), FragReadConfig::default())
+                    .await
+                    .unwrap()
+                    .rows_that_may_contain_any(field_id, &[value.as_bytes()])
+                    .await
+                    .unwrap()
+            };
+            // Legacy 2.0 files have no structural pages to check.
+            let checked = |rows: Vec<std::ops::Range<u64>>| {
+                (version != LanceFileVersion::V2_0).then_some(rows)
+            };
+            assert_eq!(rows(&dataset, 0, "seg-a").await, checked(vec![0..200]));
+            assert_eq!(rows(&dataset, 0, "seg-x").await, checked(vec![]));
+
+            // An overlay on `id` can substitute values the base file's dictionaries don't list.
+            let overlay_values: ArrayRef = Arc::new(StringArray::from(vec!["seg-x"]));
+            let dataset = commit_overlay(
+                dataset,
+                "ov",
+                0,
+                &[0],
+                OverlayCoverage::dense(bitmap([1])),
+                vec![overlay_values],
+                version,
+            )
+            .await;
+            assert_eq!(rows(&dataset, 0, "seg-x").await, None);
+            assert_eq!(rows(&dataset, 1, "n-x").await, checked(vec![]));
+        }
+
+        #[rstest]
+        #[tokio::test]
         async fn test_take_covered_and_uncovered(
             #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
         ) {

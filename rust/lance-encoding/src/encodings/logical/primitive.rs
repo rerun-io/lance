@@ -20,7 +20,7 @@ use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
     data::DataBlockBuilder,
-    decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder},
+    decoder::{BinaryPruneFilter, DecodePageTask, DecodedPage, StructuralPageDecoder},
     repdef::RepDefUnraveler,
 };
 
@@ -218,6 +218,17 @@ trait StructuralPageScheduler: std::fmt::Debug + Send {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
+    /// Whether the page may contain one of the provided `values`.
+    ///
+    /// Called after `initialize` or `load`. `false` is a guarantee that the value is absent,
+    /// `true` only means that the value may be there (and many pages will always return `true`)
+    ///
+    /// `values` never has nulls.
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool;
+    /// Whether `may_contain_any` can ever return `false` for this page.
+    ///
+    /// Known from the page layout alone, before `initialize`.
+    fn can_rule_out_values(&self) -> bool;
 }
 
 /// A chunk that has been loaded by the miniblock scheduler (but not

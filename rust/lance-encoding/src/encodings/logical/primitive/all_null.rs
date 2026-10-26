@@ -20,7 +20,7 @@ use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
 use crate::compression::{BlockDecompressor, DecompressionStrategy, create_rle_decompressor};
 use crate::data::{AllNullDataBlock, DataBlock};
-use crate::decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder};
+use crate::decoder::{BinaryPruneFilter, DecodePageTask, DecodedPage, StructuralPageDecoder};
 use crate::encodings::physical::rle::{RleDecompressor, RleRuns};
 use crate::format::metadata::CompressiveEncoding;
 use crate::format::metadata::compressive_encoding::Compression;
@@ -757,6 +757,14 @@ impl ComplexAllNullScheduler {
 }
 
 impl StructuralPageScheduler for ComplexAllNullScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        false
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        true
+    }
+
     fn init_layout(&self) -> Result<PageInitialization> {
         // Fully load the rep & def buffers, as needed
         let (rep_pos, rep_size) = self.buffer_offsets_and_sizes[0];
@@ -1084,6 +1092,14 @@ impl DecodePageTask for DecodeComplexAllNullTask {
 pub struct SimpleAllNullScheduler {}
 
 impl StructuralPageScheduler for SimpleAllNullScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        false
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        true
+    }
+
     fn needs_initialization(&self) -> bool {
         false
     }

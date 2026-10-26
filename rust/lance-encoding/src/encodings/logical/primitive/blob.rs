@@ -20,7 +20,7 @@ use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
     data::{BlockInfo, DataBlock, VariableWidthBlock},
-    decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder},
+    decoder::{BinaryPruneFilter, DecodePageTask, DecodedPage, StructuralPageDecoder},
     encodings::logical::primitive::{
         CachedPageData, PageCacheView, PageInitialization, PageInitializationBuffers, PageLoadTask,
         StructuralPageScheduler,
@@ -72,6 +72,14 @@ impl BlobDescriptionPageScheduler {
 }
 
 impl StructuralPageScheduler for BlobDescriptionPageScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        true
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        false
+    }
+
     fn needs_initialization(&self) -> bool {
         self.inner_scheduler.needs_initialization()
     }
@@ -293,6 +301,14 @@ impl BlobPageScheduler {
 }
 
 impl StructuralPageScheduler for BlobPageScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        true
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        false
+    }
+
     fn init_layout(&self) -> Result<PageInitialization> {
         self.inner_scheduler.init_layout()
     }

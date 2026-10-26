@@ -199,6 +199,14 @@ impl IndexedScheduler {
     }
 }
 impl StructuralPageScheduler for IndexedScheduler {
+    fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+        true
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        false
+    }
+
     fn set_cache(&mut self, cache: Arc<LanceCache>) {
         self.cache = (cache.capacity_bytes() != Some(0)).then_some(cache);
     }

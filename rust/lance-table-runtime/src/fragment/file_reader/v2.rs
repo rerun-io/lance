@@ -384,6 +384,25 @@ impl GenericFileReader for Reader {
         Ok(stats)
     }
 
+    fn rows_that_may_contain_any<'a>(
+        &'a self,
+        field_id: i32,
+        values: &'a [&'a [u8]],
+    ) -> BoxFuture<'a, Result<Option<Vec<Range<u64>>>>> {
+        async move {
+            let (Some(field), Some(column_index)) = (
+                self.projection.field_by_id(field_id),
+                self.field_id_to_column_idx.get(&(field_id as u32)),
+            ) else {
+                return Ok(None);
+            };
+            self.reader
+                .rows_that_may_contain_any(field, *column_index, values)
+                .await
+        }
+        .boxed()
+    }
+
     fn projection(&self) -> &Arc<Schema> {
         &self.projection
     }

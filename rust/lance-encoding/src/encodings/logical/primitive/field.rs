@@ -25,10 +25,11 @@ use crate::EncodingsIo;
 use crate::compression::DecompressionStrategy;
 use crate::data::{concat_decoded_arrays, dictionary_batch_limit};
 use crate::decoder::{
-    ColumnInfo, DecodePageTask, DecodedArray, DrainLimit, FilterExpression, IO_REQUEST_BATCH_BYTES,
-    ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo, RequestBatch,
-    ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
-    StructuralFieldScheduler, StructuralPageDecoder, StructuralSchedulingJob, UnloadedPageShard,
+    BinaryPruneFilter, ColumnInfo, DecodePageTask, DecodedArray, DrainLimit, FilterExpression,
+    IO_REQUEST_BATCH_BYTES, ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo,
+    RequestBatch, ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask,
+    StructuralFieldDecoder, StructuralFieldScheduler, StructuralPageDecoder,
+    StructuralSchedulingJob, UnloadedPageShard,
 };
 use crate::encodings::logical::primitive::blob::{BlobDescriptionPageScheduler, BlobPageScheduler};
 use crate::format::metadata::PageLayout;
@@ -281,6 +282,31 @@ impl StructuralPrimitiveFieldScheduler {
             column_index,
             target_data_type_tag,
         }
+    }
+
+    /// The rows of the pages that may hold any of `values`, as sorted, non-overlapping ranges
+    ///
+    /// Called after [`StructuralFieldScheduler::initialize`] has built every page.
+    pub(crate) fn rows_that_may_contain_any(&self, values: &BinaryPruneFilter) -> Vec<Range<u64>> {
+        let mut rows: Vec<Range<u64>> = Vec::new();
+        for page in &self.page_schedulers {
+            if !page.scheduler.may_contain_any(values) {
+                continue;
+            }
+            // Extend the previous range when pages are adjacent, so skipped pages are the only gaps.
+            match rows.last_mut() {
+                Some(last) if last.end == page.row_range.start => last.end = page.row_range.end,
+                _ => rows.push(page.row_range.clone()),
+            }
+        }
+        rows
+    }
+
+    /// Whether any page can rule out values in [`Self::rows_that_may_contain_any`].
+    pub(crate) fn can_rule_out_values(&self) -> bool {
+        self.page_schedulers
+            .iter()
+            .any(|page| page.scheduler.can_rule_out_values())
     }
 
     fn page_row_range(&self, page_index: usize) -> Range<u64> {
@@ -1407,7 +1433,9 @@ mod tests {
             CachedPage, CachedPageData, Error, PageDataCacheKey, PageInfoAndScheduler,
             PageInitialization, StructuralPrimitiveFieldScheduler,
         };
-        use crate::decoder::{FilterExpression, SchedulerContext, StructuralFieldScheduler};
+        use crate::decoder::{
+            BinaryPruneFilter, FilterExpression, SchedulerContext, StructuralFieldScheduler,
+        };
         use crate::encodings::logical::primitive::{
             PageCacheView, PageInitializationBuffers, PageLoadTask,
         };
@@ -1420,6 +1448,14 @@ mod tests {
             meta_range: Range<u64>,
         }
         impl StructuralPageScheduler for FakePageScheduler {
+            fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+                true
+            }
+
+            fn can_rule_out_values(&self) -> bool {
+                false
+            }
+
             fn init_layout(&self) -> crate::Result<PageInitialization> {
                 Ok(PageInitialization::new([Some(self.meta_range.clone())]))
             }
@@ -2079,7 +2115,9 @@ mod tests {
             CachedPageData, IO_REQUEST_BATCH_BYTES, PageInfoAndScheduler, PageInitialization,
             StructuralPageScheduler, StructuralPrimitiveFieldScheduler,
         };
-        use crate::decoder::{FilterExpression, SchedulerContext, StructuralFieldScheduler};
+        use crate::decoder::{
+            BinaryPruneFilter, FilterExpression, SchedulerContext, StructuralFieldScheduler,
+        };
         use crate::encodings::logical::primitive::{PageInitializationBuffers, PageLoadTask};
 
         /// A page that reads `data_ranges`, one shard (and one load task) per
@@ -2091,6 +2129,14 @@ mod tests {
         }
 
         impl StructuralPageScheduler for FakeDataPage {
+            fn may_contain_any(&self, _values: &BinaryPruneFilter<'_>) -> bool {
+                true
+            }
+
+            fn can_rule_out_values(&self) -> bool {
+                false
+            }
+
             fn needs_initialization(&self) -> bool {
                 false
             }
@@ -2272,5 +2318,213 @@ mod tests {
             assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected_message));
         }
+    }
+
+    /// Encodes each array as its own page of one column, returning the encoded bytes and the
+    /// column's metadata.
+    async fn encode_pages(
+        field: &lance_core::datatypes::Field,
+        arrays: Vec<ArrayRef>,
+    ) -> (Bytes, crate::decoder::ColumnInfo) {
+        use crate::decoder::{ColumnInfo, PageInfo};
+        use crate::repdef::RepDefBuilder;
+        use crate::{
+            encoder::{
+                ColumnIndexSequence, EncodingOptions, MIN_PAGE_BUFFER_ALIGNMENT, OutOfLineBuffers,
+            },
+            testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy},
+        };
+
+        let encoding_strategy = test_encoding_strategy(TestEncoding::StructuralU16);
+        let mut column_index_seq = ColumnIndexSequence::default();
+        // A one-byte cache flushes every array into its own page.
+        let encoding_options = EncodingOptions {
+            cache_bytes_per_column: 1,
+            max_page_bytes: 32 * 1024 * 1024,
+            keep_original_array: true,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut encoder = create_test_field_encoder(
+            encoding_strategy.as_ref(),
+            field,
+            &mut column_index_seq,
+            &encoding_options,
+        )
+        .unwrap();
+
+        let mut external_buffers = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut pages = Vec::new();
+        let mut row_number = 0;
+        for array in arrays {
+            let num_rows = array.len() as u64;
+            for task in encoder
+                .maybe_encode(
+                    array,
+                    &mut external_buffers,
+                    RepDefBuilder::default(),
+                    row_number,
+                    num_rows,
+                )
+                .unwrap()
+            {
+                pages.push(task.await.unwrap());
+            }
+            row_number += num_rows;
+        }
+        for task in encoder.flush(&mut external_buffers).unwrap() {
+            pages.push(task.await.unwrap());
+        }
+        let column = encoder
+            .finish(&mut external_buffers)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        pages.extend(column.final_pages);
+
+        let mut data = bytes::BytesMut::new();
+        let page_infos = pages
+            .into_iter()
+            .map(|page| {
+                let buffer_offsets_and_sizes = page
+                    .data
+                    .iter()
+                    .map(|buffer| {
+                        let offset = data.len() as u64;
+                        data.extend_from_slice(buffer);
+                        (offset, buffer.len() as u64)
+                    })
+                    .collect::<Vec<_>>();
+                PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: buffer_offsets_and_sizes.into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let column_info = ColumnInfo::new(0, page_infos.into(), Vec::new(), column.encoding);
+        (data.freeze(), column_info)
+    }
+
+    fn page_has_dictionary(page: &crate::decoder::PageInfo) -> bool {
+        matches!(
+            &page.encoding,
+            crate::decoder::PageEncoding::Structural(metadata::PageLayout {
+                layout: Some(metadata::page_layout::Layout::MiniBlockLayout(mini_block)),
+            }) if mini_block.dictionary.is_some()
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::one_value(&["seg-c"], vec![1000..2000, 3000..4050])]
+    #[case::value_in_two_pages(&["seg-a"], vec![0..1000, 2000..4050])]
+    #[case::value_with_nulls(&["seg-d"], vec![2000..4050])]
+    #[case::several_values(&["seg-b", "seg-c"], vec![0..2000, 3000..4050])]
+    #[case::missing_value(&["missing"], vec![3000..4050])]
+    #[case::no_values(&[], vec![3000..4050])]
+    #[tokio::test]
+    async fn test_rows_that_may_contain_any(
+        #[case] values: &[&str],
+        #[case] expected: Vec<Range<u64>>,
+        #[values(DataType::Utf8, DataType::LargeUtf8)] data_type: DataType,
+    ) {
+        use crate::BufferScheduler;
+        use crate::decoder::CoreFieldDecoderStrategy;
+        use arrow_array::StringArray;
+        use lance_core::cache::LanceCache;
+
+        let strings = |values: Vec<Option<String>>| -> ArrayRef {
+            arrow_cast::cast(&StringArray::from(values), &data_type).unwrap()
+        };
+        let pages = vec![
+            // Dictionary pages: two values, one value, and two values with nulls.
+            strings(
+                (0..1000)
+                    .map(|i| Some(["seg-a", "seg-b"][i % 2].to_string()))
+                    .collect(),
+            ),
+            strings(vec![Some("seg-c".to_string()); 1000]),
+            strings(
+                (0..1000)
+                    .map(|i| (i % 10 != 0).then(|| ["seg-a", "seg-d"][i % 2].to_string()))
+                    .collect(),
+            ),
+            // No dictionary: every value is distinct, and too few rows to dictionary-encode.
+            strings((0..1000).map(|i| Some(format!("unique-{i}"))).collect()),
+            strings(vec![Some("seg-c".to_string()); 50]),
+        ];
+        let field =
+            lance_core::datatypes::Field::try_from(&ArrowField::new("id", data_type.clone(), true))
+                .unwrap();
+        let (data, column_info) = encode_pages(&field, pages).await;
+        assert_eq!(
+            column_info
+                .page_infos
+                .iter()
+                .map(page_has_dictionary)
+                .collect::<Vec<_>>(),
+            vec![true, true, true, false, false]
+        );
+
+        let values = values.iter().map(|v| v.as_bytes()).collect::<Vec<_>>();
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let rows = CoreFieldDecoderStrategy::default()
+            .rows_that_may_contain_any(
+                &field,
+                &column_info,
+                &values,
+                Arc::new(BufferScheduler::new(data)) as Arc<dyn EncodingsIo>,
+                cache.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, Some(expected));
+
+        // The page metadata is cached under the key a read of the same field looks up.
+        let cache_key = PageDataCacheKey {
+            column_index: column_info.index,
+            page_index: 0,
+            view: PageCacheView::Native,
+            target_data_type_tag: format!("{:?}", field.data_type()).into(),
+        };
+        assert!(cache.get_with_key(&cache_key).await.is_some());
+    }
+
+    #[rstest::rstest]
+    #[case::not_string(Arc::new(arrow_array::Int64Array::from(vec![7; 1000])) as ArrayRef)]
+    #[case::no_dictionary_pages(
+        Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..1000).map(|i| format!("unique-{i}"))
+        )) as ArrayRef
+    )]
+    #[tokio::test]
+    async fn test_rows_that_may_contain_any_unchecked_column(#[case] array: ArrayRef) {
+        use crate::BufferScheduler;
+        use crate::decoder::CoreFieldDecoderStrategy;
+        use lance_core::cache::LanceCache;
+
+        let field = lance_core::datatypes::Field::try_from(&ArrowField::new(
+            "id",
+            array.data_type().clone(),
+            false,
+        ))
+        .unwrap();
+        let (data, column_info) = encode_pages(&field, vec![array]).await;
+
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let rows = CoreFieldDecoderStrategy::default()
+            .rows_that_may_contain_any(
+                &field,
+                &column_info,
+                &[b"7".as_slice()],
+                Arc::new(BufferScheduler::new(data)) as Arc<dyn EncodingsIo>,
+                cache.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, None);
+        // Nothing was loaded for a column that can't be checked.
+        assert_eq!(cache.stats().await.num_entries, 0);
     }
 }

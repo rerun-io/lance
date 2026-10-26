@@ -77,6 +77,16 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     /// Get storage statistics for this file (ignored by v1 reader)
     fn storage_stats(&self) -> Result<Vec<(u32, u64)>>;
 
+    /// The rows of the field with `field_id` that may hold any of `values`, `None` when this
+    /// file can't tell (see [`ProjectedFileReader::rows_that_may_contain_any`]).
+    fn rows_that_may_contain_any<'a>(
+        &'a self,
+        _field_id: i32,
+        _values: &'a [&'a [u8]],
+    ) -> BoxFuture<'a, Result<Option<Vec<Range<u64>>>>> {
+        futures::future::ready(Ok(None)).boxed()
+    }
+
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
     fn clone_box(&self) -> Box<dyn GenericFileReader>;

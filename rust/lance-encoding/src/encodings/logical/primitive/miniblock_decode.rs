@@ -31,7 +31,7 @@ use crate::compression::{BlockDecompressor, DecompressionStrategy, MiniBlockDeco
 #[cfg(feature = "bitpacking")]
 use crate::data::{BlockInfo, FixedWidthDataBlock};
 use crate::data::{DataBlock, DataBlockBuilder, DictionaryDataBlock, VariableWidthBlock};
-use crate::decoder::{DecodePageTask, DecodedPage, StructuralPageDecoder};
+use crate::decoder::{BinaryPruneFilter, DecodePageTask, DecodedPage, StructuralPageDecoder};
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::InlineBitpacking;
 use crate::format::metadata::compressive_encoding::Compression;
@@ -1490,6 +1490,40 @@ impl CachedPageData for MiniBlockCacheableState {
     }
 }
 
+impl MiniBlockCacheableState {
+    /// Whether the page's dictionary may contain one of `values`.
+    fn dictionary_may_contain_any(&self, values: &BinaryPruneFilter<'_>) -> bool {
+        // Without a variable-width dictionary nothing can be ruled out
+        let Some(DataBlock::VariableWidth(dictionary)) = self.dictionary.as_deref() else {
+            return true;
+        };
+        match dictionary.bits_per_offset {
+            32 => variable_width_contains_any(
+                &dictionary.data,
+                &dictionary.offsets.borrow_to_typed_slice::<u32>(),
+                values,
+            ),
+            64 => variable_width_contains_any(
+                &dictionary.data,
+                &dictionary.offsets.borrow_to_typed_slice::<u64>(),
+                values,
+            ),
+            _ => true,
+        }
+    }
+}
+
+fn variable_width_contains_any<O: ArrowNativeType>(
+    data: &[u8],
+    offsets: &[O],
+    values: &BinaryPruneFilter<'_>,
+) -> bool {
+    offsets.windows(2).any(|bounds| {
+        data.get(bounds[0].as_usize()..bounds[1].as_usize())
+            .is_none_or(|value| values.contains(value))
+    })
+}
+
 /// A scheduler for a page that has been encoded with the mini-block layout
 ///
 /// Scheduling mini-block encoded data is simple in concept and somewhat complex
@@ -2221,6 +2255,16 @@ fn build_chunk_index(
 }
 
 impl StructuralPageScheduler for MiniBlockScheduler {
+    fn may_contain_any(&self, values: &BinaryPruneFilter<'_>) -> bool {
+        self.page_meta
+            .as_ref()
+            .is_none_or(|page_meta| page_meta.dictionary_may_contain_any(values))
+    }
+
+    fn can_rule_out_values(&self) -> bool {
+        self.dictionary.is_some()
+    }
+
     fn set_cache(&mut self, cache: Arc<LanceCache>) {
         self.structural_cache = self.structural_projection.is_some().then_some(cache);
     }
@@ -4594,6 +4638,22 @@ mod tests {
         assert!(
             error.to_string().contains("chunks"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[rstest]
+    #[case::valid(b"ab", &[0, 1, 2], false)]
+    #[case::out_of_bounds(b"a", &[0, 2], true)]
+    #[case::decreasing(b"abc", &[2, 1], true)]
+    fn test_variable_width_contains_any_keeps_invalid_offsets(
+        #[case] data: &[u8],
+        #[case] offsets: &[u32],
+        #[case] may_contain: bool,
+    ) {
+        let values = crate::decoder::BinaryPruneFilter::new(&[b"z"]);
+        assert_eq!(
+            super::variable_width_contains_any(data, offsets, &values),
+            may_contain
         );
     }
 }
