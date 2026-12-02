@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::vec;
 
 use crate::Dataset;
-use crate::dataset::UpdateBuilder;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{AutoCleanupParams, UpdateBuilder};
 use crate::datatypes::Schema;
 use lance_table::io::commit::ManifestNamingScheme;
 
@@ -504,6 +504,62 @@ async fn test_tag(
     assert!(tag1_after_second_update.updated_at > tag1_before_second_update.updated_at);
     dataset = dataset.checkout_version("tag1").await.unwrap();
     assert_eq!(dataset.manifest.version, 1);
+}
+
+/// A tag on an old version must not stop auto cleanup: the tagged version stays
+/// and the untagged ones are still removed.
+#[tokio::test]
+async fn test_auto_cleanup_keeps_tagged_versions() {
+    let test_uri = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "i",
+        DataType::UInt32,
+        false,
+    )]));
+    let mut tagged_batch = None;
+    for version in 1..=4u32 {
+        // The mock clock does not advance on its own, and with `older_than` zero a
+        // version is old only if it was committed before the current time.
+        MockClock::set_system_time(std::time::Duration::from_secs(version.into()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt32Array::from_iter_values(
+                version * 10..version * 10 + 10,
+            ))],
+        )
+        .unwrap();
+        let params = if version == 1 {
+            WriteParams {
+                auto_cleanup: Some(AutoCleanupParams {
+                    interval: 1,
+                    older_than: chrono::TimeDelta::zero(),
+                }),
+                ..Default::default()
+            }
+        } else {
+            WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }
+        };
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let dataset = Dataset::write(reader, test_uri.as_str(), Some(params))
+            .await
+            .unwrap();
+        if version == 1 {
+            dataset.tags().create("keep", 1).await.unwrap();
+            tagged_batch = Some(dataset.scan().try_into_batch().await.unwrap());
+        }
+    }
+
+    // A commit cleans up from the version before it, so that version stays.
+    let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let versions = dataset.versions().await.unwrap();
+    let versions: Vec<u64> = versions.iter().map(|v| v.version).collect();
+    assert_eq!(versions, [1, 3, 4]);
+    let tagged = dataset.checkout_version("keep").await.unwrap();
+    let batch = tagged.scan().try_into_batch().await.unwrap();
+    assert_eq!(Some(batch), tagged_batch);
 }
 
 #[rstest]
