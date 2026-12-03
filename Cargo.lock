@@ -5038,8 +5038,7 @@ dependencies = [
 [[package]]
 name = "lance-namespace-reqwest-client"
 version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba3f0a235e3ed5f8805205649ccc7d7d0f3df23ce1294242c9265ad488d7f19d"
+source = "git+https://github.com/rerun-io/lance-namespace?branch=emilk%2Ftls-features-0.8.6#11d7f0e8062be686e971cd615a486cf2fe9afd81"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
