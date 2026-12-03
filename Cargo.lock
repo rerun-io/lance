@@ -5038,7 +5038,7 @@ dependencies = [
 [[package]]
 name = "lance-namespace-reqwest-client"
 version = "0.8.6"
-source = "git+https://github.com/rerun-io/lance-namespace?branch=emilk%2Ftls-features-0.8.6#11d7f0e8062be686e971cd615a486cf2fe9afd81"
+source = "git+https://github.com/rerun-io/lance-namespace?branch=emilk%2Foptional-apis-0.8.6#3a8e64264ede88627ff5555d56a2e9bc5b3057a4"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

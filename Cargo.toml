@@ -74,9 +74,10 @@ lance-linalg = { version = "=10.0.0", path = "./rust/lance-linalg" }
 lance-namespace = { version = "=10.0.0", path = "./rust/lance-namespace" }
 lance-namespace-impls = { version = "=10.0.0", path = "./rust/lance-namespace-impls" }
 lance-namespace-datafusion = { version = "=7.0.0-beta.9", path = "./rust/lance-namespace-datafusion" }
-# Lance only uses the models, so leave the TLS backend (and its crypto provider) to the application.
-# The fork adds the TLS features that upstream lance-namespace-reqwest-client 0.8.6 lacks.
-lance-namespace-reqwest-client = { git = "https://github.com/rerun-io/lance-namespace", branch = "emilk/tls-features-0.8.6", default-features = false }
+# Without default features this is only the models: no `reqwest`, and no TLS backend.
+# `lance-namespace/apis` (enabled by `lance-namespace-impls/rest`) adds the HTTP client functions.
+# The fork adds the `apis` and TLS features that upstream lance-namespace-reqwest-client 0.8.6 lacks.
+lance-namespace-reqwest-client = { git = "https://github.com/rerun-io/lance-namespace", branch = "emilk/optional-apis-0.8.6", default-features = false }
 lance-select = { version = "=10.0.0", path = "./rust/lance-select" }
 lance-tokenizer = { version = "=10.0.0", path = "./rust/lance-tokenizer" }
 lance-table = { version = "=10.0.0", path = "./rust/lance-table" }
