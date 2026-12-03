@@ -35,6 +35,7 @@ pub mod models {
 }
 
 // Re-export APIs from the reqwest client
+#[cfg(feature = "apis")]
 pub mod apis {
     pub use lance_namespace_reqwest_client::apis::*;
 }
