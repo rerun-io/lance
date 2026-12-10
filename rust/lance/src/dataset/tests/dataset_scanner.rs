@@ -837,3 +837,89 @@ async fn check_results(
         .unwrap();
     assert_eq!(ids.values(), expected_ids);
 }
+
+/// Paging through an index-answered filter must return every matching row
+/// once, in fragment order. After deferred-remap compaction, the rewritten
+/// fragment goes to the tail and counts as indexed through the fragment reuse
+/// index, so the unindexed append that precedes it is the first fragment in
+/// the manifest that the index does not cover.
+#[tokio::test]
+async fn test_scan_limit_offset_with_uncovered_first_fragment() {
+    use crate::dataset::WriteMode;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use arrow_array::types::Int32Type;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "value",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = |range: std::ops::Range<i32>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(range))],
+        )
+        .unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch(0..20))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["value"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch(20..30))], schema.clone()),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let fragment_ids: Vec<u64> = dataset
+        .get_fragments()
+        .iter()
+        .map(|f| f.id() as u64)
+        .collect();
+    assert_eq!(fragment_ids, vec![2, 3]);
+
+    let mut values = Vec::new();
+    for offset in (0..30).step_by(2) {
+        let mut scan = dataset.scan();
+        scan.filter("value < 1000")
+            .unwrap()
+            .limit(Some(2), Some(offset))
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        values.extend_from_slice(batch["value"].as_primitive::<Int32Type>().values());
+    }
+    let expected: Vec<i32> = (20..30).chain(0..20).collect();
+    assert_eq!(values, expected);
+}
