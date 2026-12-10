@@ -235,6 +235,36 @@ impl<'a> TransactionRebase<'a> {
         )
     }
 
+    /// Refuse gaps in the transaction history required to safely rebase.
+    ///
+    /// `missing` lists versions between the transaction's read version and
+    /// `latest_version` whose manifests were cleaned up, so their transactions
+    /// cannot be checked for conflicts.
+    pub(crate) fn check_missing_versions(
+        &self,
+        missing: &[u64],
+        latest_version: u64,
+    ) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // A missing transaction may have changed or removed any source fragment.
+        // Publishing a staged fragment without checking it can undo that write.
+        if !self.modified_fragment_ids.is_empty() {
+            return Err(Error::retryable_commit_conflict_source(
+                latest_version,
+                format!(
+                    "versions {missing:?} between transaction read version {} and latest \
+                     version {latest_version} were cleaned up, so {} cannot safely modify \
+                     existing fragments; retry the operation on the latest version",
+                    self.transaction.read_version, self.transaction.operation
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Check whether the transaction conflicts with another transaction.
     /// Mutate the current [TransactionRebase] based on `other_transaction` to be used for
     /// eventually finishing the rebase process.
