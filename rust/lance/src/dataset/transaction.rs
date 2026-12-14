@@ -1555,6 +1555,36 @@ impl Operation {
     }
 }
 
+/// Computes a commit's table-metadata update from the manifest that a commit
+/// attempt is about to write.
+///
+/// Set with [`crate::dataset::CommitBuilder::with_table_metadata_update`].
+#[derive(Clone)]
+pub(crate) struct TableMetadataUpdate(Arc<TableMetadataUpdateFn>);
+
+type TableMetadataUpdateFn = dyn Fn(&Manifest) -> Result<UpdateMap> + Send + Sync;
+
+impl TableMetadataUpdate {
+    pub(crate) fn new(
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(update))
+    }
+
+    /// Applies the update computed from `manifest` to its table metadata.
+    pub(crate) fn apply(&self, manifest: &mut Manifest) -> Result<()> {
+        let update = (self.0)(manifest)?;
+        apply_update_map(&mut manifest.table_metadata, &update);
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for TableMetadataUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableMetadataUpdate")
+    }
+}
+
 /// Helper function to apply UpdateMap changes to a HashMap<String, String>
 fn apply_update_map(
     target: &mut std::collections::HashMap<String, String>,

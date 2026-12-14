@@ -4141,6 +4141,9 @@ pub(crate) struct ManifestWriteConfig {
     use_legacy_format: Option<bool>,           // default None
     storage_format: Option<DataStorageFormat>, // default None
     disable_transaction_file: bool,            // default false
+    /// Applied to the manifest of every commit attempt; `None` leaves its
+    /// table metadata as the transaction built it.
+    table_metadata_update: Option<transaction::TableMetadataUpdate>, // default None
 }
 
 impl Default for ManifestWriteConfig {
@@ -4152,6 +4155,7 @@ impl Default for ManifestWriteConfig {
             disable_transaction_file: false,
             use_legacy_format: None,
             storage_format: None,
+            table_metadata_update: None,
         }
     }
 }
@@ -4159,6 +4163,15 @@ impl Default for ManifestWriteConfig {
 impl ManifestWriteConfig {
     pub fn disable_transaction_file(&self) -> bool {
         self.disable_transaction_file
+    }
+
+    /// Applies the commit's table-metadata update, if it has one, to the
+    /// manifest a commit attempt is about to write.
+    pub(crate) fn apply_table_metadata_update(&self, manifest: &mut Manifest) -> Result<()> {
+        match &self.table_metadata_update {
+            Some(update) => update.apply(manifest),
+            None => Ok(()),
+        }
     }
 
     #[cfg(test)]

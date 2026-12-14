@@ -9,7 +9,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::{
-    format::{DataStorageFormat, is_detached_version},
+    format::{DataStorageFormat, Manifest, is_detached_version},
     io::commit::{CommitConfig, CommitHandler, ManifestNamingScheme},
 };
 
@@ -20,7 +20,7 @@ use crate::{
         builder::DatasetBuilder,
         commit_detached_transaction, commit_new_dataset, commit_transaction,
         refs::Refs,
-        transaction::{Operation, Transaction},
+        transaction::{Operation, TableMetadataUpdate, Transaction, UpdateMap},
     },
     session::Session,
 };
@@ -50,6 +50,7 @@ pub struct CommitBuilder<'a> {
     affected_rows: Option<RowAddrTreeMap>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     timeout: Option<Duration>,
+    table_metadata_update: Option<TableMetadataUpdate>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -72,6 +73,7 @@ impl<'a> CommitBuilder<'a> {
             affected_rows: None,
             transaction_properties: None,
             timeout: Some(DEFAULT_COMMIT_TIMEOUT),
+            table_metadata_update: None,
         }
     }
 
@@ -220,6 +222,59 @@ impl<'a> CommitBuilder<'a> {
         transaction_properties: HashMap<String, String>,
     ) -> Self {
         self.transaction_properties = Some(Arc::new(transaction_properties));
+        self
+    }
+
+    /// Change the table metadata in the same version as the transaction, with
+    /// an update computed from the manifest the commit writes.
+    ///
+    /// Each commit attempt calls `update` with the manifest it is about to
+    /// write: the transaction is applied, its new fragments have their ids, and
+    /// the table metadata is that of the version the attempt builds on, with
+    /// the transaction's own changes to it. This holds for an
+    /// [`Operation::Overwrite`] too, which keeps the previous table metadata
+    /// and numbers its fragments from 0. An [`Operation::Restore`] writes the
+    /// restored version's fragments and table metadata, and the first commit
+    /// of a new table has only the transaction's own table metadata, or for an
+    /// [`Operation::Clone`] that of the source. The returned [`UpdateMap`] is applied
+    /// to that manifest's table metadata. An attempt that loses the race to
+    /// another writer is followed by one that calls `update` again, on the
+    /// newer version.
+    ///
+    /// `update` runs inside the commit, so it should be quick and must not
+    /// block. If it returns an error, the commit fails with that error and
+    /// writes no version.
+    ///
+    /// The update is not recorded in the transaction, so a concurrent writer
+    /// cannot tell that this commit changed an entry: an
+    /// [`Operation::UpdateConfig`] that changes the same entry and lands
+    /// afterwards overwrites it without a conflict. Change entries that are
+    /// maintained this way only through `update`.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::dataset::transaction::{Transaction, UpdateMap};
+    /// # async fn commit(dataset: Arc<Dataset>, transaction: Transaction) -> Result<Dataset> {
+    /// // Record the ids of the table's fragments in the version that has them.
+    /// CommitBuilder::new(dataset)
+    ///     .with_table_metadata_update(|manifest| {
+    ///         let ids: Vec<String> = manifest.fragments.iter().map(|f| f.id.to_string()).collect();
+    ///         Ok(UpdateMap {
+    ///             update_entries: vec![("fragment_ids".to_string(), ids.join(",")).into()],
+    ///             replace: false,
+    ///         })
+    ///     })
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_table_metadata_update(
+        mut self,
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        self.table_metadata_update = Some(TableMetadataUpdate::new(update));
         self
     }
 
@@ -402,6 +457,7 @@ impl<'a> CommitBuilder<'a> {
                 .storage_format
                 .map(ConcreteFileVersion::from)
                 .map(DataStorageFormat::new),
+            table_metadata_update: self.table_metadata_update.clone(),
             ..Default::default()
         };
 
@@ -573,7 +629,16 @@ mod tests {
 
     use crate::utils::test::ThrottledStoreWrapper;
 
-    use crate::dataset::{InsertBuilder, WriteParams};
+    use crate::dataset::{
+        InsertBuilder, MergeInsertBuilder, TRANSACTIONS_DIR, WhenMatched, WhenNotMatched,
+        WriteMode, WriteParams,
+    };
+    use arrow::array::RecordBatchIterator;
+    use lance_core::utils::tempfile::TempStrDir;
+    use std::collections::{BTreeSet, HashSet};
+    use std::ops::Range;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
@@ -1121,5 +1186,394 @@ mod tests {
             "read_iops = {}; a full listing was likely used",
             io_stats.read_iops
         );
+    }
+
+    /// Table-metadata entry holding the comma-separated ids of the fragments
+    /// that [`record_fragments`] has recorded.
+    const RECORDED: &str = "recorded_fragments";
+
+    fn id_batch(ids: Range<i32>) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(ids))]).unwrap()
+    }
+
+    /// Ten rows per fragment, so a write of 20 rows makes two fragments.
+    fn ten_rows_per_fragment(mode: WriteMode) -> WriteParams {
+        WriteParams {
+            mode,
+            max_rows_per_file: 10,
+            max_rows_per_group: 10,
+            ..Default::default()
+        }
+    }
+
+    /// Data-file paths of the fragments a prepared transaction adds.
+    fn written_paths(transaction: &Transaction) -> HashSet<String> {
+        let fragments = match &transaction.operation {
+            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => fragments,
+            Operation::Update { new_fragments, .. } => new_fragments,
+            other => panic!("unexpected operation {other}"),
+        };
+        fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+            .collect()
+    }
+
+    /// An update that keeps, under [`RECORDED`], the recorded fragments that
+    /// the manifest still has, plus the fragments whose data files are in
+    /// `written`, by the ids the manifest gives them. `start_empty` drops the
+    /// fragments recorded so far.
+    fn record_fragments(
+        written: HashSet<String>,
+        start_empty: bool,
+    ) -> impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static {
+        move |manifest| {
+            let mut ids: BTreeSet<u64> = match manifest.table_metadata.get(RECORDED) {
+                Some(value) if !start_empty => value
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(|id| id.parse().unwrap())
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            let live: HashSet<u64> = manifest.fragments.iter().map(|f| f.id).collect();
+            ids.retain(|id| live.contains(id));
+            ids.extend(
+                manifest
+                    .fragments
+                    .iter()
+                    .filter(|f| f.files.iter().any(|file| written.contains(&file.path)))
+                    .map(|f| f.id),
+            );
+            let value = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            Ok(UpdateMap {
+                update_entries: vec![(RECORDED.to_string(), value).into()],
+                replace: false,
+            })
+        }
+    }
+
+    fn recorded(dataset: &Dataset) -> Vec<u64> {
+        dataset.manifest.table_metadata[RECORDED]
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    fn fragment_ids(dataset: &Dataset) -> Vec<u64> {
+        dataset.manifest.fragments.iter().map(|f| f.id).collect()
+    }
+
+    /// A new table in `dir` with fragments 0 and 1, both recorded by the
+    /// commit that creates it.
+    ///
+    /// A directory rather than `memory://`: the commit that creates a
+    /// `memory://` table does not see the data files that the separate
+    /// `InsertBuilder` wrote.
+    async fn table_with_recorded_fragments(dir: &TempStrDir) -> Arc<Dataset> {
+        let transaction = InsertBuilder::new(dir)
+            .with_params(&ten_rows_per_fragment(WriteMode::Create))
+            .execute_uncommitted(vec![id_batch(0..20)])
+            .await
+            .unwrap();
+        let written = written_paths(&transaction);
+        let dataset = CommitBuilder::new(dir)
+            .with_table_metadata_update(record_fragments(written, false))
+            .execute(transaction)
+            .await
+            .unwrap();
+        assert_eq!(recorded(&dataset), vec![0, 1]);
+        Arc::new(dataset)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum WriteKind {
+        Append,
+        MergeInsert,
+        Overwrite,
+    }
+
+    #[rstest::rstest]
+    #[case::append(WriteKind::Append, vec![0, 1, 2, 3])]
+    // Upserting ids 0..10 rewrites fragment 0 whole, so it is removed.
+    #[case::merge_insert(WriteKind::MergeInsert, vec![1, 2])]
+    // An overwrite numbers its fragments from 0 again; writing three tells
+    // them apart from the two the table was created with.
+    #[case::overwrite(WriteKind::Overwrite, vec![0, 1, 2])]
+    #[tokio::test]
+    async fn test_table_metadata_update_records_assigned_ids(
+        #[case] kind: WriteKind,
+        #[case] expected_ids: Vec<u64>,
+    ) {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+
+        let (transaction, affected_rows) = match kind {
+            WriteKind::Append | WriteKind::Overwrite => {
+                let (mode, ids) = match kind {
+                    WriteKind::Append => (WriteMode::Append, 20..40),
+                    _ => (WriteMode::Overwrite, 20..50),
+                };
+                let transaction = InsertBuilder::new(dataset.clone())
+                    .with_params(&ten_rows_per_fragment(mode))
+                    .execute_uncommitted(vec![id_batch(ids)])
+                    .await
+                    .unwrap();
+                (transaction, None)
+            }
+            WriteKind::MergeInsert => {
+                let batch = id_batch(0..10);
+                let schema = batch.schema();
+                let uncommitted =
+                    MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
+                        .unwrap()
+                        .when_matched(WhenMatched::UpdateAll)
+                        .when_not_matched(WhenNotMatched::InsertAll)
+                        .try_build()
+                        .unwrap()
+                        .execute_uncommitted(RecordBatchIterator::new(vec![Ok(batch)], schema))
+                        .await
+                        .unwrap();
+                (uncommitted.transaction, uncommitted.affected_rows)
+            }
+        };
+        let written = written_paths(&transaction);
+        let start_empty = matches!(kind, WriteKind::Overwrite);
+
+        let mut builder = CommitBuilder::new(dataset)
+            .with_table_metadata_update(record_fragments(written, start_empty));
+        if let Some(affected_rows) = affected_rows {
+            builder = builder.with_affected_rows(affected_rows);
+        }
+        let dataset = builder.execute(transaction).await.unwrap();
+
+        assert_eq!(fragment_ids(&dataset), expected_ids);
+        assert_eq!(recorded(&dataset), expected_ids);
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_update_sees_transaction_metadata_updates() {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![("shared", "from_transaction").into()],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        );
+
+        let dataset = CommitBuilder::new(dataset)
+            .with_table_metadata_update(|manifest| {
+                let seen = manifest.table_metadata.get("shared").cloned();
+                Ok(UpdateMap {
+                    update_entries: vec![
+                        ("seen_by_update".to_string(), seen).into(),
+                        ("shared", "from_update").into(),
+                    ],
+                    replace: false,
+                })
+            })
+            .execute(transaction)
+            .await
+            .unwrap();
+
+        let table_metadata = &dataset.manifest.table_metadata;
+        assert_eq!(table_metadata["seen_by_update"], "from_transaction");
+        assert_eq!(table_metadata["shared"], "from_update");
+        assert_eq!(recorded(&dataset), vec![0, 1]);
+    }
+
+    /// A commit whose first attempt loses the race to another writer calls the
+    /// update again, on the version that writer committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_table_metadata_update_reruns_after_lost_race() {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+        let prepare_append = |ids: Range<i32>| {
+            let dataset = dataset.clone();
+            async move {
+                InsertBuilder::new(dataset)
+                    .with_params(&ten_rows_per_fragment(WriteMode::Append))
+                    .execute_uncommitted(vec![id_batch(ids)])
+                    .await
+                    .unwrap()
+            }
+        };
+        let slow = prepare_append(20..40).await;
+        let fast = prepare_append(40..60).await;
+
+        // The slow commit's first call to its update waits until the fast
+        // commit has landed, so its first attempt loses the race.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_sender, entered) = std::sync::mpsc::channel();
+        let (resume, resume_receiver) = std::sync::mpsc::channel::<()>();
+        let resume_receiver = Mutex::new(resume_receiver);
+        let record_slow = record_fragments(written_paths(&slow), false);
+        let update_calls = calls.clone();
+        let slow_commit = tokio::spawn(
+            CommitBuilder::new(dataset.clone())
+                .with_table_metadata_update(move |manifest| {
+                    if update_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered_sender.send(()).unwrap();
+                        resume_receiver
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(60))
+                            .unwrap();
+                    }
+                    record_slow(manifest)
+                })
+                .execute(slow),
+        );
+
+        entered.recv_timeout(Duration::from_secs(60)).unwrap();
+        let fast_written = written_paths(&fast);
+        let after_fast = CommitBuilder::new(dataset.clone())
+            .with_table_metadata_update(record_fragments(fast_written, false))
+            .execute(fast)
+            .await
+            .unwrap();
+        assert_eq!(recorded(&after_fast), vec![0, 1, 2, 3]);
+        resume.send(()).unwrap();
+
+        let after_slow = slow_commit.await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(after_slow.manifest.version, after_fast.manifest.version + 1);
+        assert_eq!(fragment_ids(&after_slow), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(recorded(&after_slow), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[rstest::rstest]
+    #[case::existing_table(false)]
+    #[case::new_table(true)]
+    #[tokio::test]
+    async fn test_table_metadata_update_error_fails_commit(#[case] new_table: bool) {
+        let dir = TempStrDir::default();
+        let (builder, transaction) = if new_table {
+            let transaction = InsertBuilder::new(&dir)
+                .with_params(&ten_rows_per_fragment(WriteMode::Create))
+                .execute_uncommitted(vec![id_batch(0..20)])
+                .await
+                .unwrap();
+            (CommitBuilder::new(&dir), transaction)
+        } else {
+            let dataset = table_with_recorded_fragments(&dir).await;
+            let transaction = InsertBuilder::new(dataset.clone())
+                .with_params(&ten_rows_per_fragment(WriteMode::Append))
+                .execute_uncommitted(vec![id_batch(20..40)])
+                .await
+                .unwrap();
+            (CommitBuilder::new(dataset), transaction)
+        };
+        let transaction_files = transaction_file_count(&dir);
+
+        let error = builder
+            .with_table_metadata_update(|_| Err(Error::invalid_input("update failed")))
+            .execute(transaction)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("update failed"), "{error}");
+        // The failed commit leaves neither a version nor a transaction file.
+        assert_eq!(transaction_file_count(&dir), transaction_files);
+        let opened = Dataset::open(dir.as_str()).await;
+        if new_table {
+            assert!(opened.is_err());
+        } else {
+            assert_eq!(opened.unwrap().manifest.version, 1);
+        }
+    }
+
+    fn transaction_file_count(dir: &TempStrDir) -> usize {
+        std::fs::read_dir(std::path::Path::new(dir.as_str()).join(TRANSACTIONS_DIR))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// A restore writes the restored version's fragments and table metadata,
+    /// and that is what the update sees.
+    #[tokio::test]
+    async fn test_table_metadata_update_sees_restored_version() {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+        let transaction = InsertBuilder::new(dataset.clone())
+            .with_params(&ten_rows_per_fragment(WriteMode::Append))
+            .execute_uncommitted(vec![id_batch(20..40)])
+            .await
+            .unwrap();
+        let written = written_paths(&transaction);
+        let dataset = CommitBuilder::new(dataset)
+            .with_table_metadata_update(record_fragments(written, false))
+            .execute(transaction)
+            .await
+            .unwrap();
+        assert_eq!(recorded(&dataset), vec![0, 1, 2, 3]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_update = seen.clone();
+        let restore = Transaction::new(
+            dataset.manifest.version,
+            Operation::Restore { version: 1 },
+            None,
+        );
+        let restored = CommitBuilder::new(Arc::new(dataset))
+            .with_table_metadata_update(move |manifest| {
+                seen_by_update.lock().unwrap().push((
+                    manifest.version,
+                    manifest.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+                    manifest.table_metadata.get(RECORDED).cloned(),
+                ));
+                Ok(UpdateMap {
+                    update_entries: vec![("restore_seen", "yes").into()],
+                    replace: false,
+                })
+            })
+            .execute(restore)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(3, vec![0, 1], Some("0,1".to_string()))]
+        );
+        assert_eq!(restored.manifest.version, 3);
+        assert_eq!(recorded(&restored), vec![0, 1]);
+        assert_eq!(restored.manifest.table_metadata["restore_seen"], "yes");
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_update_applies_to_detached_commit() {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+        let transaction = InsertBuilder::new(dataset.clone())
+            .with_params(&ten_rows_per_fragment(WriteMode::Append))
+            .execute_uncommitted(vec![id_batch(20..40)])
+            .await
+            .unwrap();
+        let written = written_paths(&transaction);
+
+        let detached = CommitBuilder::new(dataset)
+            .with_detached(true)
+            .with_table_metadata_update(record_fragments(written, false))
+            .execute(transaction)
+            .await
+            .unwrap();
+
+        assert!(is_detached_version(detached.manifest.version));
+        assert_eq!(recorded(&detached), vec![0, 1, 2, 3]);
     }
 }

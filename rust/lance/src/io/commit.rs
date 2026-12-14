@@ -133,6 +133,23 @@ async fn cleanup_transaction_file(
     }
 }
 
+/// Applies the commit's table-metadata update to the manifest an attempt is
+/// about to write. If the update fails, the attempt's transaction file is
+/// removed: the attempt has written no manifest that could reference it.
+async fn apply_table_metadata_update(
+    write_config: &ManifestWriteConfig,
+    manifest: &mut Manifest,
+    object_store: &ObjectStore,
+    base_path: &Path,
+    transaction_file: &str,
+) -> Result<()> {
+    let result = write_config.apply_table_metadata_update(manifest);
+    if result.is_err() {
+        cleanup_transaction_file(object_store, base_path, transaction_file).await;
+    }
+    result
+}
+
 /// Who owns the manifest at a version, checked after a failed commit attempt.
 #[derive(Debug)]
 enum CommitOutcome {
@@ -423,6 +440,14 @@ async fn do_commit_new_dataset(
             transaction.build_manifest(None, vec![], &transaction_file, write_config)?;
         (manifest, indices)
     };
+    apply_table_metadata_update(
+        write_config,
+        &mut manifest,
+        object_store,
+        base_path,
+        &transaction_file,
+    )
+    .await?;
 
     let result = write_manifest_file(
         object_store,
@@ -1076,6 +1101,14 @@ pub(crate) async fn do_commit_detached_transaction(
         };
 
         manifest.version = random_version;
+        apply_table_metadata_update(
+            write_config,
+            &mut manifest,
+            object_store,
+            &dataset.base,
+            &transaction_file,
+        )
+        .await?;
 
         // recompute_stats is always false so far because detached manifests are newer than
         // the old stats bug.
@@ -1388,6 +1421,14 @@ pub(crate) async fn commit_transaction(
         };
 
         manifest.version = target_version;
+        apply_table_metadata_update(
+            write_config,
+            &mut manifest,
+            object_store,
+            &dataset.base,
+            transaction_file,
+        )
+        .await?;
 
         let previous_writer_version = &dataset.manifest.writer_version;
         // The versions of Lance prior to when we started writing the writer version
