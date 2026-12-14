@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import sys
 from typing import Optional
 
 import pytest
 
+from . import venv_manager
 from .venv_manager import _lance_namespace_dependency
 
 
@@ -28,3 +30,36 @@ from .venv_manager import _lance_namespace_dependency
 )
 def test_lance_namespace_dependency(version: str, expected: Optional[str]):
     assert _lance_namespace_dependency(version) == expected
+
+
+def test_persistent_venv_rebuilds_a_marker_without_test_dependencies(
+    monkeypatch, tmp_path
+):
+    version = "15.0.0"
+    venv_path = tmp_path / "venv"
+    executor = venv_manager.VenvExecutor(version, venv_path, persistent=True)
+
+    def create_python():
+        executor.python_path.parent.mkdir(parents=True)
+        executor.python_path.touch()
+
+    create_python()
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    (venv_path / ".compat_ref").write_text(f"{version}\n{python_version}")
+
+    installs = []
+
+    def run(cmd, **kwargs):
+        if cmd[1:3] == ["-m", "venv"]:
+            create_python()
+        else:
+            installs.append(cmd)
+
+    monkeypatch.delenv("COMPAT_PREBUILT_REF", raising=False)
+    monkeypatch.setattr(venv_manager.subprocess, "run", run)
+    executor.create()
+    assert len(installs) == 1
+    assert "numpy" in installs[0]
+
+    venv_manager.VenvExecutor(version, venv_path, persistent=True).create()
+    assert len(installs) == 1
