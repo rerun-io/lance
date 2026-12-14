@@ -43,6 +43,10 @@ def _venv_lock(lock_path: Path):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+# The runner imports the test modules inside each compatibility venv.
+_COMPAT_TEST_DEPENDENCIES = ("numpy", "pytest")
+
+
 NAMESPACE_0_6_DEPENDENCY = "lance-namespace<0.7"
 NAMESPACE_0_7_DEPENDENCY = "lance-namespace>=0.7.2,<0.8"
 NAMESPACE_0_8_DEPENDENCY = "lance-namespace>=0.8.0,<0.9"
@@ -175,29 +179,20 @@ class VenvExecutor:
     def _marker_path(self) -> Path:
         return self.venv_path / ".compat_ref"
 
-    @staticmethod
-    def _python_version_tag() -> str:
-        return f"{sys.version_info.major}.{sys.version_info.minor}"
+    @property
+    def _marker_contents(self) -> str:
+        python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        dependencies = " ".join(_COMPAT_TEST_DEPENDENCIES)
+        return f"{self.version}\n{python_version}\n{dependencies}"
 
     def _validate_venv(self) -> bool:
-        """A cached venv is reusable if it exists, its recorded ref matches, and it was
-        built with the same Python major.minor as the current interpreter.
-
-        The marker file format is two lines: `<lance_ref>\\n<python_major.minor>`.
-        Old single-line markers (no Python version) are treated as stale so the venv
-        is rebuilt — this handles cached venvs from a different Python installation."""
+        """Check that the cached ref, Python version, and test dependencies match."""
         if not self.python_path.exists():
             return False
         try:
-            lines = self._marker_path.read_text().strip().splitlines()
+            return self._marker_path.read_text().strip() == self._marker_contents
         except OSError:
             return False
-        if not lines or lines[0] != self.version:
-            return False
-        # Require a Python version line; single-line markers are stale.
-        if len(lines) < 2 or lines[1] != self._python_version_tag():
-            return False
-        return True
 
     def create(self):
         """Create the virtual environment and install the specified Lance version."""
@@ -229,14 +224,20 @@ class VenvExecutor:
                     self._install_release_wheel()
                 else:
                     self._build_from_source()
-                self._marker_path.write_text(
-                    f"{self.version}\n{self._python_version_tag()}"
-                )
+                self._marker_path.write_text(self._marker_contents)
         self._created = True
 
     def _install_wheel(self, wheel: str):
         subprocess.run(
-            [str(self.python_path), "-m", "pip", "install", "--quiet", wheel, "pytest"],
+            [
+                str(self.python_path),
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                wheel,
+                *_COMPAT_TEST_DEPENDENCIES,
+            ],
             check=True,
             capture_output=True,
         )
@@ -255,7 +256,7 @@ class VenvExecutor:
                 "--extra-index-url",
                 "https://pypi.fury.io/lancedb/",
                 f"pylance=={self.version}",
-                "pytest",
+                *_COMPAT_TEST_DEPENDENCIES,
                 # Older Lance wheels (e.g. 2.0.1, 4.0.0b1) import
                 # CreateEmptyTableRequest from lance_namespace, which was
                 # removed in lance-namespace 0.7.0. Pin so old wheels resolve a
@@ -287,7 +288,7 @@ class VenvExecutor:
                 capture_output=True,
             )
         subprocess.run(
-            [py, "-m", "pip", "install", "--quiet", "maturin", "pytest", "pyarrow"],
+            [py, "-m", "pip", "install", "--quiet", "maturin", "pyarrow"],
             check=True,
             capture_output=True,
         )
@@ -310,11 +311,7 @@ class VenvExecutor:
             capture_output=True,
         )
         wheel = next(wheels.glob("pylance-*.whl"))
-        subprocess.run(
-            [py, "-m", "pip", "install", "--quiet", str(wheel)],
-            check=True,
-            capture_output=True,
-        )
+        self._install_wheel(str(wheel))
 
     def _ensure_subprocess(self):
         """Ensure the persistent subprocess is running."""
