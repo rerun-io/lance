@@ -14,7 +14,7 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::can_write_dataset;
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, Manifest};
 use lance_table::io::commit::CommitHandler;
 use object_store::path::Path;
 
@@ -22,7 +22,9 @@ use crate::Dataset;
 use crate::blob::normalize_prepared_blob_schema;
 use crate::dataset::ReadParams;
 use crate::dataset::builder::DatasetBuilder;
-use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+use crate::dataset::transaction::{
+    Operation, TableMetadataUpdate, Transaction, TransactionBuilder, UpdateMap,
+};
 use crate::dataset::write::{
     validate_and_resolve_target_bases_with_primary, write_fragments_internal,
 };
@@ -52,6 +54,7 @@ pub struct InsertBuilder<'a> {
     // TODO: make these parameters a part of the builder, and add specific methods.
     params: Option<&'a WriteParams>,
     write_progress: Option<WriteProgressFn>,
+    table_metadata_update: Option<TableMetadataUpdate>,
 }
 
 impl<'a> InsertBuilder<'a> {
@@ -60,6 +63,7 @@ impl<'a> InsertBuilder<'a> {
             dest: dest.into(),
             params: None,
             write_progress: None,
+            table_metadata_update: None,
         }
     }
 
@@ -80,12 +84,54 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    /// Change the table metadata in the same version as the insert, with an
+    /// update computed from the manifest the commit writes.
+    ///
+    /// Applies to [`Self::execute`] and [`Self::execute_stream`], which commit.
+    /// [`Self::execute_uncommitted`] and [`Self::execute_uncommitted_stream`]
+    /// do not commit, and refuse a builder that has an update: give it to the
+    /// [`CommitBuilder`] that commits their transaction instead.
+    ///
+    /// See [`CommitBuilder::with_table_metadata_update`] for when `update` is
+    /// called, what it sees, and what a concurrent writer can and cannot tell.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::{InsertBuilder, WriteMode, WriteParams};
+    /// # use lance::dataset::transaction::UpdateMap;
+    /// # async fn overwrite(uri: &str, data: Vec<RecordBatch>) -> Result<Dataset> {
+    /// // An overwrite numbers its fragments from 0 and keeps the table
+    /// // metadata, so drop the entry that names the replaced fragments.
+    /// InsertBuilder::new(uri)
+    ///     .with_params(&WriteParams {
+    ///         mode: WriteMode::Overwrite,
+    ///         ..Default::default()
+    ///     })
+    ///     .with_table_metadata_update(|_manifest| {
+    ///         Ok(UpdateMap {
+    ///             update_entries: vec![("fragment_ids", None).into()],
+    ///             replace: false,
+    ///         })
+    ///     })
+    ///     .execute(data)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_table_metadata_update(
+        mut self,
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        self.table_metadata_update = Some(TableMetadataUpdate::new(update));
+        self
+    }
+
     /// Execute the insert operation with the given data.
     ///
     /// This writes the data fragments and commits them into the dataset.
     pub async fn execute(&self, data: Vec<RecordBatch>) -> Result<Dataset> {
         let (transaction, context) = self.write_uncommitted_impl(data).await?;
-        Self::do_commit(&context, transaction).await
+        self.do_commit(&context, transaction).await
     }
 
     /// Execute the insert operation with the given stream.
@@ -102,7 +148,7 @@ impl<'a> InsertBuilder<'a> {
         schema: Schema,
     ) -> Result<Dataset> {
         let (transaction, context) = self.write_uncommitted_stream_impl(stream, schema).await?;
-        Self::do_commit(&context, transaction).await
+        self.do_commit(&context, transaction).await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -130,10 +176,28 @@ impl<'a> InsertBuilder<'a> {
     /// # }
     /// ```
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
+        self.refuse_table_metadata_update()?;
         self.write_uncommitted_impl(data).await.map(|(t, _)| t)
     }
 
-    async fn do_commit(context: &WriteContext<'_>, transaction: Transaction) -> Result<Dataset> {
+    /// Fails before anything is written: an update set on a builder whose
+    /// transaction is committed elsewhere would otherwise never run.
+    fn refuse_table_metadata_update(&self) -> Result<()> {
+        if self.table_metadata_update.is_some() {
+            return Err(Error::invalid_input(
+                "InsertBuilder::with_table_metadata_update applies only to execute and \
+                 execute_stream, which commit; give the update to the CommitBuilder that \
+                 commits the transaction of execute_uncommitted or execute_uncommitted_stream",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn do_commit(
+        &self,
+        context: &WriteContext<'_>,
+        transaction: Transaction,
+    ) -> Result<Dataset> {
         let mut commit_builder = CommitBuilder::new(context.dest.clone())
             .use_stable_row_ids(context.params.enable_stable_row_ids)
             .with_storage_format(context.storage_version)
@@ -148,6 +212,10 @@ impl<'a> InsertBuilder<'a> {
 
         if let Some(session) = context.params.session.as_ref() {
             commit_builder = commit_builder.with_session(session.clone());
+        }
+
+        if let Some(update) = &self.table_metadata_update {
+            commit_builder = commit_builder.with_built_table_metadata_update(update.clone());
         }
 
         commit_builder.execute(transaction).await
@@ -182,6 +250,7 @@ impl<'a> InsertBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
+        self.refuse_table_metadata_update()?;
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (transaction, _) = self.write_uncommitted_stream_impl(stream, schema).await?;
         Ok(transaction)

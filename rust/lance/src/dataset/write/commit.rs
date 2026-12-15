@@ -278,6 +278,13 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// [`Self::with_table_metadata_update`] with an update that is already
+    /// built, for a builder that commits on its caller's behalf.
+    pub(crate) fn with_built_table_metadata_update(mut self, update: TableMetadataUpdate) -> Self {
+        self.table_metadata_update = Some(update);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         let timeout = self.timeout;
         if let Some(t) = timeout
@@ -1575,5 +1582,121 @@ mod tests {
 
         assert!(is_detached_version(detached.manifest.version));
         assert_eq!(recorded(&detached), vec![0, 1, 2, 3]);
+    }
+
+    /// Records the ids of all the manifest's fragments under [`RECORDED`].
+    fn record_all_fragments(manifest: &Manifest) -> Result<UpdateMap> {
+        let ids: Vec<String> = manifest
+            .fragments
+            .iter()
+            .map(|f| f.id.to_string())
+            .collect();
+        Ok(UpdateMap {
+            update_entries: vec![(RECORDED.to_string(), ids.join(",")).into()],
+            replace: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_insert_builder_table_metadata_update_on_append() {
+        let dir = TempStrDir::default();
+        let dataset = table_with_recorded_fragments(&dir).await;
+
+        let dataset = InsertBuilder::new(dataset)
+            .with_params(&ten_rows_per_fragment(WriteMode::Append))
+            .with_table_metadata_update(record_all_fragments)
+            .execute(vec![id_batch(20..40)])
+            .await
+            .unwrap();
+
+        assert_eq!(dataset.manifest.version, 2);
+        assert_eq!(recorded(&dataset), vec![0, 1, 2, 3]);
+    }
+
+    /// An overwrite through a path: the update sees the replaced table's
+    /// metadata and the new fragments numbered from 0, and drops the entry.
+    #[tokio::test]
+    async fn test_insert_builder_table_metadata_update_on_overwrite_stream() {
+        let dir = TempStrDir::default();
+        table_with_recorded_fragments(&dir).await;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_update = seen.clone();
+        let batch = id_batch(20..50);
+        let schema = batch.schema();
+        let dataset = InsertBuilder::new(&dir)
+            .with_params(&ten_rows_per_fragment(WriteMode::Overwrite))
+            .with_table_metadata_update(move |manifest| {
+                seen_by_update.lock().unwrap().push((
+                    manifest.table_metadata.get(RECORDED).cloned(),
+                    manifest.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+                ));
+                Ok(UpdateMap {
+                    update_entries: vec![(RECORDED, None).into()],
+                    replace: false,
+                })
+            })
+            .execute_stream(RecordBatchIterator::new(vec![Ok(batch)], schema))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Some("0,1".to_string()), vec![0, 1, 2])]
+        );
+        assert_eq!(dataset.manifest.version, 2);
+        assert!(!dataset.manifest.table_metadata.contains_key(RECORDED));
+    }
+
+    #[tokio::test]
+    async fn test_insert_builder_table_metadata_update_error_fails_insert() {
+        let dir = TempStrDir::default();
+        table_with_recorded_fragments(&dir).await;
+        let transaction_files = transaction_file_count(&dir);
+
+        let error = InsertBuilder::new(&dir)
+            .with_params(&ten_rows_per_fragment(WriteMode::Append))
+            .with_table_metadata_update(|_| Err(Error::invalid_input("update failed")))
+            .execute(vec![id_batch(20..40)])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("update failed"), "{error}");
+        assert_eq!(transaction_file_count(&dir), transaction_files);
+        let dataset = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(dataset.manifest.version, 1);
+    }
+
+    /// The uncommitted variants refuse an update before they write anything,
+    /// since the commit that would run it is not theirs.
+    #[rstest::rstest]
+    #[case::batches(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn test_insert_builder_table_metadata_update_refused_uncommitted(#[case] stream: bool) {
+        let dir = TempStrDir::default();
+        let params = ten_rows_per_fragment(WriteMode::Create);
+        let builder = InsertBuilder::new(&dir)
+            .with_params(&params)
+            .with_table_metadata_update(record_all_fragments);
+
+        let batch = id_batch(0..20);
+        let error = if stream {
+            let schema = batch.schema();
+            builder
+                .execute_uncommitted_stream(RecordBatchIterator::new(vec![Ok(batch)], schema))
+                .await
+        } else {
+            builder.execute_uncommitted(vec![batch]).await
+        }
+        .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("with_table_metadata_update"),
+            "{error}"
+        );
+        assert!(!std::path::Path::new(dir.as_str()).join("data").exists());
     }
 }

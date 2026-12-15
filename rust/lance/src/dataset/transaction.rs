@@ -1558,7 +1558,8 @@ impl Operation {
 /// Computes a commit's table-metadata update from the manifest that a commit
 /// attempt is about to write.
 ///
-/// Set with [`crate::dataset::CommitBuilder::with_table_metadata_update`].
+/// Set with [`crate::dataset::CommitBuilder::with_table_metadata_update`] or
+/// [`crate::dataset::InsertBuilder::with_table_metadata_update`].
 #[derive(Clone)]
 pub(crate) struct TableMetadataUpdate(Arc<TableMetadataUpdateFn>);
 
