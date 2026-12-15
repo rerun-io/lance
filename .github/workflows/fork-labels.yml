@@ -1,14 +1,15 @@
 name: Fork Labels
 
 on:
-  # pull_request_target takes both the workflow and the labels from the base
-  # branch, so the check covers every open PR into a release line rather than
-  # only branches cut after it landed. The branch filter is deliberately broad:
-  # the script itself skips lines older than 10.0.0, which is what keeps
-  # release-8.0.0 and release-9.0.0 out, so this file needs no edit when a new
-  # line is cut. The labeled and unlabeled types re-run the check when a label
-  # is fixed, so a failure clears without a push.
-  pull_request_target:
+  # Plain pull_request, not pull_request_target: GitHub blocks
+  # pull_request_target on public repositories by default since 2026-12-02,
+  # and this check needs no secrets or write access, so it has no reason to
+  # ask for them. The branch filter is deliberately broad: the script itself
+  # skips lines older than 10.0.0, which is what keeps release-8.0.0 and
+  # release-9.0.0 out, so this file needs no edit when a new line is cut. The
+  # labeled and unlabeled types re-run the check when a label is fixed, so a
+  # failure clears without a push.
+  pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
     branches:
       - release-*
@@ -25,9 +26,5 @@ jobs:
     name: Require fork labels
     runs-on: ubuntu-latest
     steps:
-      # Checks out the base branch, not the PR head: under pull_request_target
-      # that is the trusted side, and it is the copy of the script we want to
-      # run. A PR editing the script is therefore checked by the merged
-      # version, not by its own.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - run: python3 ci/rerun_fork.py check
