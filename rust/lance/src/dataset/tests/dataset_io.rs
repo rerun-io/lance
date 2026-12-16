@@ -1106,6 +1106,7 @@ async fn test_write_manifest(
             use_legacy_format: None,
             storage_format: None,
             disable_transaction_file: false,
+            table_metadata_update: None,
         },
         dataset.manifest_location.naming_scheme,
         None,
