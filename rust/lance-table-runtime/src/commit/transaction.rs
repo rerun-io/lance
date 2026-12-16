@@ -32,8 +32,8 @@ use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{index_usability, load_attempt_indices, validate_new_segments};
 use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome, write_manifest_file,
-    write_transaction_file,
+    CommitOutcome, apply_table_metadata_update, cleanup_transaction_file, verify_commit_outcome,
+    write_manifest_file, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{TransactionReadSource, load_and_sort_new_transactions};
@@ -615,6 +615,14 @@ pub async fn commit_transaction(
         .await?;
 
         manifest.version = target_version;
+        Box::pin(apply_table_metadata_update(
+            build_config,
+            &mut manifest,
+            object_store,
+            &dataset.state.base,
+            transaction_file,
+        ))
+        .await?;
 
         let previous_writer_version = &dataset.manifest.writer_version;
         // The versions of Lance prior to when we started writing the writer version

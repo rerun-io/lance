@@ -21,8 +21,8 @@ use crate::{Table, TableSession};
 use super::CommitHooks;
 use super::migration::fix_schema;
 use super::publish::{
-    CommitOutcome, cleanup_spilled_clone_files, cleanup_transaction_file, verify_commit_outcome,
-    write_manifest_file, write_transaction_file,
+    CommitOutcome, apply_table_metadata_update, cleanup_spilled_clone_files,
+    cleanup_transaction_file, verify_commit_outcome, write_manifest_file, write_transaction_file,
 };
 
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
@@ -244,6 +244,23 @@ pub async fn commit_new_dataset(
             transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;
         (manifest, indices)
     };
+    // Boxed with its cleanup: an error held across the cleanup's await would be
+    // stored in the commit future itself.
+    Box::pin(async {
+        let applied = apply_table_metadata_update(
+            &build_config,
+            &mut manifest,
+            object_store,
+            base_path,
+            &transaction_file,
+        )
+        .await;
+        if applied.is_err() {
+            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+        }
+        applied
+    })
+    .await?;
 
     if !manifest.uses_non_reusable_field_ids() {
         fix_schema(&mut manifest)?;

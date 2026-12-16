@@ -11,12 +11,12 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
-    ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
+    ClusteringDefinition, DataStorageFormat, Manifest, ManifestBuildConfig, is_detached_version,
 };
 use lance_table::io::commit::{
     CommitConfig, CommitHandler, ManifestNamingScheme, commit_handler_from_url,
 };
-use lance_table::transaction::{Operation, Transaction};
+use lance_table::transaction::{Operation, TableMetadataUpdate, Transaction, UpdateMap};
 use object_store::path::Path;
 use tracing::info;
 
@@ -396,6 +396,66 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     pub fn with_append_idempotency_property(mut self, property: impl Into<String>) -> Self {
         self.append_idempotency_property = Some(property.into());
+        self
+    }
+
+    /// Change the table metadata in the same version as the transaction, with
+    /// an update computed from the manifest the commit writes.
+    ///
+    /// Each commit attempt calls `update` with the manifest it is about to write:
+    /// the transaction is applied, its new fragments have their ids, and the table
+    /// metadata is that of the version the attempt builds on, with the
+    /// transaction's own changes to it. This holds for an [`Operation::Overwrite`]
+    /// too, which keeps the previous table metadata and gives its fragments ids
+    /// above every id the table has used. An [`Operation::Restore`] writes the
+    /// restored version's fragments and table metadata, and the first commit of a
+    /// new table has only the transaction's own table metadata, or for an
+    /// [`Operation::Clone`] that of the source. The returned [`UpdateMap`] is
+    /// applied to that manifest's table metadata. An attempt that loses the race to
+    /// another writer is followed by one that calls `update` again, on the newer
+    /// version.
+    ///
+    /// `update` runs inside the commit, so it should be quick and must not
+    /// block. If it returns an error, the commit fails with that error and
+    /// writes no version.
+    ///
+    /// The update is not recorded in the transaction, so a concurrent writer
+    /// cannot tell that this commit changed an entry: an
+    /// [`Operation::UpdateConfig`] that changes the same entry and lands
+    /// afterwards overwrites it without a conflict. Change entries that are
+    /// maintained this way only through `update`.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::Result;
+    /// # use lance_table::transaction::{Transaction, UpdateMap};
+    /// # use lance_table_runtime::{CommitBuilder, Table};
+    /// # async fn commit(table: Arc<Table>, transaction: Transaction) -> Result<Table> {
+    /// // Record the ids of the table's fragments in the version that has them.
+    /// CommitBuilder::new(table)
+    ///     .with_table_metadata_update(|manifest| {
+    ///         let ids: Vec<String> = manifest.fragments.iter().map(|f| f.id.to_string()).collect();
+    ///         Ok(UpdateMap {
+    ///             update_entries: vec![("fragment_ids".to_string(), ids.join(",")).into()],
+    ///             replace: false,
+    ///         })
+    ///     })
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_table_metadata_update(
+        self,
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_built_table_metadata_update(TableMetadataUpdate::new(update))
+    }
+
+    /// [`Self::with_table_metadata_update`] with an update that is already
+    /// built, for a builder that commits on its caller's behalf.
+    #[doc(hidden)]
+    pub fn with_built_table_metadata_update(mut self, update: TableMetadataUpdate) -> Self {
+        self.manifest_config = self.manifest_config.with_table_metadata_update(update);
         self
     }
 

@@ -13,9 +13,11 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, Manifest};
 use lance_table::io::commit::CommitHandler;
-use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
+use lance_table::transaction::{
+    Operation, TableMetadataUpdate, Transaction, TransactionBuilder, UpdateMap,
+};
 use object_store::path::Path;
 use tracing::info;
 
@@ -54,6 +56,7 @@ pub struct InsertBuilder<'a> {
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     lifecycle_hook: Option<Arc<dyn CommitLifecycleHook>>,
+    table_metadata_update: Option<TableMetadataUpdate>,
 }
 
 impl<'a> InsertBuilder<'a> {
@@ -70,6 +73,7 @@ impl<'a> InsertBuilder<'a> {
             seed_hook: None,
             index_hook: None,
             lifecycle_hook: None,
+            table_metadata_update: None,
         }
     }
 
@@ -142,6 +146,31 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    /// Change the table metadata in the same version as the insert, with an
+    /// update computed from the manifest the commit writes.
+    ///
+    /// Applies to [`Self::execute`] and [`Self::execute_stream`], which commit.
+    /// [`Self::execute_uncommitted`] and [`Self::execute_uncommitted_stream`]
+    /// do not commit, and refuse a builder that has an update: give it to the
+    /// [`CommitBuilder`] that commits their transaction instead.
+    ///
+    /// See [`CommitBuilder::with_table_metadata_update`] for when `update` is
+    /// called, what it sees, and what a concurrent writer can and cannot tell.
+    pub fn with_table_metadata_update(
+        self,
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_built_table_metadata_update(TableMetadataUpdate::new(update))
+    }
+
+    /// [`Self::with_table_metadata_update`] with an update that is already
+    /// built, for a builder that inserts on its caller's behalf.
+    #[doc(hidden)]
+    pub fn with_built_table_metadata_update(mut self, update: TableMetadataUpdate) -> Self {
+        self.table_metadata_update = Some(update);
+        self
+    }
+
     /// Execute the insert operation with the given data.
     ///
     /// This writes the data fragments and commits them into the dataset.
@@ -192,7 +221,21 @@ impl<'a> InsertBuilder<'a> {
     /// # }
     /// ```
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
+        self.refuse_table_metadata_update()?;
         self.write_uncommitted_impl(data).await.map(|(t, _)| t)
+    }
+
+    /// Fails before anything is written: an update set on a builder whose
+    /// transaction is committed elsewhere would otherwise never run.
+    fn refuse_table_metadata_update(&self) -> Result<()> {
+        if self.table_metadata_update.is_some() {
+            return Err(Error::invalid_input(
+                "InsertBuilder::with_table_metadata_update applies only to execute and \
+                 execute_stream, which commit; give the update to the CommitBuilder that \
+                 commits the transaction of execute_uncommitted or execute_uncommitted_stream",
+            ));
+        }
+        Ok(())
     }
 
     async fn do_commit(
@@ -225,6 +268,10 @@ impl<'a> InsertBuilder<'a> {
 
         if let Some(hook) = &self.index_hook {
             commit_builder = commit_builder.with_index_hook(hook.clone());
+        }
+
+        if let Some(update) = &self.table_metadata_update {
+            commit_builder = commit_builder.with_built_table_metadata_update(update.clone());
         }
 
         Box::pin(commit_builder.execute_with_lifecycle(transaction, self.lifecycle_hook.as_deref()))
@@ -260,6 +307,7 @@ impl<'a> InsertBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
+        self.refuse_table_metadata_update()?;
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (transaction, _) = self.write_uncommitted_stream_impl(stream, schema).await?;
         Ok(transaction)

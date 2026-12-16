@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
+use lance_table::format::Manifest;
+use lance_table::transaction::TableMetadataUpdate;
 use lance_table_runtime::InsertBuilder as RuntimeInsertBuilder;
 
-use crate::dataset::transaction::Transaction;
+use crate::dataset::transaction::{Transaction, UpdateMap};
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -36,6 +38,7 @@ pub struct InsertBuilder<'a> {
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
     disable_dictionary_split: bool,
+    table_metadata_update: Option<TableMetadataUpdate>,
 }
 
 impl<'a> InsertBuilder<'a> {
@@ -47,6 +50,7 @@ impl<'a> InsertBuilder<'a> {
             preassigned_data_file_name: None,
             inherited_field_ids: false,
             disable_dictionary_split: false,
+            table_metadata_update: None,
         }
     }
 
@@ -87,6 +91,48 @@ impl<'a> InsertBuilder<'a> {
     /// This overrides any `write_progress` set in [`WriteParams`].
     pub fn progress(mut self, callback: impl Fn(WriteStats) + Send + Sync + 'static) -> Self {
         self.write_progress = Some(WriteProgressFn::new(callback));
+        self
+    }
+
+    /// Change the table metadata in the same version as the insert, with an
+    /// update computed from the manifest the commit writes.
+    ///
+    /// Applies to [`Self::execute`] and [`Self::execute_stream`], which commit.
+    /// [`Self::execute_uncommitted`] and [`Self::execute_uncommitted_stream`]
+    /// do not commit, and refuse a builder that has an update: give it to the
+    /// [`CommitBuilder`] that commits their transaction instead.
+    ///
+    /// See [`CommitBuilder::with_table_metadata_update`] for when `update` is
+    /// called, what it sees, and what a concurrent writer can and cannot tell.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::{InsertBuilder, WriteMode, WriteParams};
+    /// # use lance::dataset::transaction::UpdateMap;
+    /// # async fn overwrite(uri: &str, data: Vec<RecordBatch>) -> Result<Dataset> {
+    /// // An overwrite keeps the table metadata, so drop the entry that
+    /// // names the replaced fragments.
+    /// InsertBuilder::new(uri)
+    ///     .with_params(&WriteParams {
+    ///         mode: WriteMode::Overwrite,
+    ///         ..Default::default()
+    ///     })
+    ///     .with_table_metadata_update(|_manifest| {
+    ///         Ok(UpdateMap {
+    ///             update_entries: vec![("fragment_ids", None).into()],
+    ///             replace: false,
+    ///         })
+    ///     })
+    ///     .execute(data)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_table_metadata_update(
+        mut self,
+        update: impl Fn(&Manifest) -> Result<UpdateMap> + Send + Sync + 'static,
+    ) -> Self {
+        self.table_metadata_update = Some(TableMetadataUpdate::new(update));
         self
     }
 
@@ -195,6 +241,9 @@ impl<'a> InsertBuilder<'a> {
         }
         if self.disable_dictionary_split {
             builder = builder.with_dictionary_split_disabled();
+        }
+        if let Some(update) = &self.table_metadata_update {
+            builder = builder.with_built_table_metadata_update(update.clone());
         }
         builder
     }

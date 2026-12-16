@@ -24,6 +24,7 @@ use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FL
 use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
+use crate::transaction::TableMetadataUpdate;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
@@ -925,6 +926,10 @@ pub struct ManifestBuildConfig {
     /// last-updated-at versions; the build cannot read a data file itself. Only
     /// consulted for fragments whose sequences are spilled.
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
+    /// Applied to the manifest of every commit attempt; `None` leaves its
+    /// table metadata as the transaction built it. Not recorded in the
+    /// transaction.
+    table_metadata_update: Option<TableMetadataUpdate>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -938,6 +943,7 @@ impl Default for ManifestBuildConfig {
             activate_non_reusable_field_ids: false,
             clustering_definitions: None,
             spilled_row_lineage: Default::default(),
+            table_metadata_update: None,
         }
     }
 }
@@ -1083,6 +1089,25 @@ impl ManifestBuildConfig {
     /// Preloaded external row lineage sequences for this build attempt.
     pub fn spilled_row_lineage(&self) -> &Arc<crate::rowids::version::SpilledRowLineage> {
         &self.spilled_row_lineage
+    }
+
+    /// Compute a table-metadata update from the manifest each commit attempt
+    /// is about to write, and apply it to that manifest's table metadata.
+    ///
+    /// The committer calls [`Self::apply_table_metadata_update`] once per
+    /// attempt, after the manifest is built and given its version.
+    pub fn with_table_metadata_update(mut self, update: TableMetadataUpdate) -> Self {
+        self.table_metadata_update = Some(update);
+        self
+    }
+
+    /// Applies the table-metadata update, if there is one, to the manifest a
+    /// commit attempt is about to write.
+    pub fn apply_table_metadata_update(&self, manifest: &mut Manifest) -> Result<()> {
+        match &self.table_metadata_update {
+            Some(update) => update.apply(manifest),
+            None => Ok(()),
+        }
     }
 }
 

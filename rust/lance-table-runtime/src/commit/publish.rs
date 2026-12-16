@@ -103,6 +103,23 @@ pub(super) async fn cleanup_transaction_file(
 /// its commit conclusively failed (the relocated FRI entry's spilled
 /// `details.binpb`). Never called when the commit outcome is unknown: the
 /// clone may have landed and still need them.
+/// Applies the commit's table-metadata update to the manifest an attempt is
+/// about to write. If the update fails, the attempt's transaction file is
+/// removed: the attempt has written no manifest that could reference it.
+pub(super) async fn apply_table_metadata_update(
+    build_config: &ManifestBuildConfig,
+    manifest: &mut Manifest,
+    object_store: &ObjectStore,
+    base_path: &Path,
+    transaction_file: &str,
+) -> Result<()> {
+    let result = build_config.apply_table_metadata_update(manifest);
+    if result.is_err() {
+        cleanup_transaction_file(object_store, base_path, transaction_file).await;
+    }
+    result
+}
+
 pub(super) async fn cleanup_spilled_clone_files(
     object_store: &ObjectStore,
     spilled_files: &[Path],
