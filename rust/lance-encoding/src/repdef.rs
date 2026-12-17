@@ -4140,4 +4140,39 @@ mod tests {
             ]))
         );
     }
+
+    #[test]
+    fn test_repdef_summary_includes_retained_and_concatenated_list_offsets() {
+        let rows_per_chunk = 262_144usize;
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(
+            (0..=rows_per_chunk as i32).collect::<Vec<_>>(),
+        ));
+        let mut builder = RepDefBuilder::default();
+        builder.add_offsets(offsets.clone(), None);
+        builder.add_offsets(offsets, None);
+        builder.add_no_null(rows_per_chunk);
+
+        let single = builder.summary((rows_per_chunk / 8) as u64);
+        let two_chunks = single.merge(single);
+        // 524,288 rows across two list layers retain > 8 MiB of `i64` offsets; coalescing
+        // two chunks doubles the live offset peak during `normalize` (> 16 MiB offsets + 4 MiB rep).
+        assert!(
+            single.estimated_serialization_bytes() >= 2 * (rows_per_chunk as u64) * 8,
+            "single chunk summary must include retained i64 offsets"
+        );
+        assert!(
+            two_chunks.estimated_serialization_bytes() >= 4 * (2 * rows_per_chunk as u64) * 8,
+            "multi-chunk summary must double retained i64 offsets for normalize concatenation, got {}",
+            two_chunks.estimated_serialization_bytes()
+        );
+
+        // Flat nullable Boolean columns keep 0 extra rep/def charge so ordinary (non-merge)
+        // writes preserve their historical single-page sizing under the 8 MiB cache.
+        let mut flat_bool = RepDefBuilder::default();
+        flat_bool.add_validity_bitmap(NullBuffer::from(vec![true, false, true, true]));
+        assert_eq!(flat_bool.summary(1).estimated_serialization_bytes(), 0);
+        // Zero-width leaves (e.g. `Null` / `FixedSizeBinary(0)`) still charge `2 B/item`
+        // so they cannot buffer unbounded `def_levels` into one page.
+        assert_eq!(flat_bool.summary(0).estimated_serialization_bytes(), 8);
+    }
 }

@@ -125,3 +125,61 @@ impl AccumulationQueue {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int32Array};
+
+    use super::AccumulationQueue;
+
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+
+    fn empty() -> ArrayRef {
+        Arc::new(Int32Array::from(Vec::<i32>::new()))
+    }
+
+    #[test]
+    fn test_value_less_arrays_never_flush_without_extra_bytes() {
+        let mut queue = AccumulationQueue::new(MIB, 0, true);
+        for i in 0..1000 {
+            assert!(queue.insert(empty(), i, 1).is_none());
+        }
+        assert_eq!(queue.flush().unwrap().2, 1000);
+    }
+
+    #[test]
+    fn test_extra_bytes_flush_value_less_arrays() {
+        let mut queue = AccumulationQueue::new(MIB, 0, true);
+        let mut pages = Vec::new();
+        for i in 0..10 {
+            if let Some(page) = queue.insert_with_extra_bytes(empty(), i, 1, 300 * KIB, 300 * KIB) {
+                pages.push(page);
+            }
+        }
+        // 300 KiB per array against a 1 MiB budget: a page every fourth array.
+        assert_eq!(
+            pages.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(),
+            [(0, 4), (4, 4)]
+        );
+        assert_eq!(queue.flush().map(|p| (p.1, p.2)), Some((8, 2)));
+    }
+
+    #[test]
+    fn test_standalone_extra_bytes_charged_when_starting_a_page() {
+        let mut queue = AccumulationQueue::new(MIB, 0, true);
+        assert!(
+            queue
+                .insert_with_extra_bytes(empty(), 0, 1, 0, 2 * MIB)
+                .is_some()
+        );
+        assert!(queue.insert_with_extra_bytes(empty(), 1, 1, 0, 0).is_none());
+        assert!(
+            queue
+                .insert_with_extra_bytes(empty(), 2, 1, 2 * MIB, 0)
+                .is_some()
+        );
+    }
+}
