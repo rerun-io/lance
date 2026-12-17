@@ -42,11 +42,33 @@ impl AccumulationQueue {
         row_number: u64,
         num_rows: u64,
     ) -> Option<(Vec<ArrayRef>, u64, u64)> {
+        self.insert_with_extra_bytes(array, row_number, num_rows, 0, 0)
+    }
+
+    /// Like [`Self::insert`], but also charges the rep/def serialization workspace the
+    /// array brings to the page budget: `coalesce_extra_bytes` when it joins buffered
+    /// arrays, `standalone_extra_bytes` when it starts a page.
+    pub(crate) fn insert_with_extra_bytes(
+        &mut self,
+        array: ArrayRef,
+        row_number: u64,
+        num_rows: u64,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> Option<(Vec<ArrayRef>, u64, u64)> {
+        let extra_bytes = if self.buffered_arrays.is_empty() {
+            standalone_extra_bytes
+        } else {
+            coalesce_extra_bytes
+        };
         if self.row_number == u64::MAX {
             self.row_number = row_number;
         }
         self.num_rows += num_rows;
-        self.current_bytes += array.get_array_memory_size() as u64;
+        self.current_bytes = self
+            .current_bytes
+            .saturating_add(array.get_array_memory_size() as u64)
+            .saturating_add(extra_bytes);
         if self.current_bytes > self.cache_bytes {
             debug!(
                 "Flushing column {} page of size {} bytes (unencoded)",

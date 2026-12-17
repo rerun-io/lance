@@ -5326,6 +5326,7 @@ pub struct PrimitiveStructuralEncoder {
 
     keep_original_array: bool,
     accumulated_repdefs: Vec<RepDefBuilder>,
+    accumulated_repdef_summary: crate::repdef::RepDefSummary,
     page_encodings: Arc<[PrimitivePageEncoding]>,
     column_index: u32,
     field: Field,
@@ -5424,6 +5425,7 @@ impl PrimitiveStructuralEncoder {
             ),
             keep_original_array: options.keep_original_array,
             accumulated_repdefs: Vec::new(),
+            accumulated_repdef_summary: crate::repdef::RepDefSummary::default(),
             column_index,
             page_encodings,
             field,
@@ -7791,14 +7793,42 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         num_rows: u64,
     ) -> Result<Vec<EncodeTask>> {
         let array = Self::extract_validity(array, &mut repdef, self.keep_original_array)?;
+        let logical_leaf_bytes = match array.data_type() {
+            DataType::Null => 0,
+            DataType::Boolean => array.len().div_ceil(8) as u64,
+            DataType::FixedSizeBinary(width) => {
+                (array.len() as u64).saturating_mul((*width).max(0) as u64)
+            }
+            dt if dt.primitive_width().is_some() => {
+                (array.len() as u64).saturating_mul(dt.primitive_width().unwrap_or(1) as u64)
+            }
+            _ => array.get_array_memory_size() as u64,
+        };
+        let chunk_summary = repdef.summary(logical_leaf_bytes);
+        let standalone_extra_bytes = chunk_summary.estimated_serialization_bytes();
+        let combined_summary = self.accumulated_repdef_summary.merge(chunk_summary);
+        let coalesce_extra_bytes = combined_summary
+            .estimated_serialization_bytes()
+            .saturating_sub(
+                self.accumulated_repdef_summary
+                    .estimated_serialization_bytes(),
+            );
         self.accumulated_repdefs.push(repdef);
 
         if let Some((arrays, row_number, num_rows)) =
-            self.accumulation_queue.insert(array, row_number, num_rows)
+            self.accumulation_queue.insert_with_extra_bytes(
+                array,
+                row_number,
+                num_rows,
+                coalesce_extra_bytes,
+                standalone_extra_bytes,
+            )
         {
             let accumulated_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+            self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
             Ok(self.do_flush(arrays, accumulated_repdefs, row_number, num_rows)?)
         } else {
+            self.accumulated_repdef_summary = combined_summary;
             Ok(vec![])
         }
     }
@@ -7807,6 +7837,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
     fn flush(&mut self, _external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         if let Some((arrays, row_number, num_rows)) = self.accumulation_queue.flush() {
             let accumulated_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+            self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
             Ok(self.do_flush(arrays, accumulated_repdefs, row_number, num_rows)?)
         } else {
             Ok(vec![])
