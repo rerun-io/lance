@@ -6841,4 +6841,53 @@ mod tests {
         );
         assert_eq!(validate(empty_struct, true, &[0], vec![9]).unwrap(), 9);
     }
+
+    #[tokio::test]
+    async fn test_all_null_list_column_is_paged_by_write_buffer() {
+        let fs = FsFixture::default();
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("props", DataType::List(item.clone()), true),
+        ]));
+        const ROWS: usize = 8192;
+        const BATCHES: usize = 64;
+        let batches = (0..BATCHES)
+            .map(|b| {
+                let ids = Int32Array::from_iter_values(
+                    (0..ROWS as i32).map(|i| b as i32 * ROWS as i32 + i),
+                );
+                let props = ListArray::new_null(item.clone(), ROWS);
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(props)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        // 64 KiB per column: an all-null list column carries no values, so only its buffered
+        // offsets and rep/def levels can bring it to the budget.
+        write_lance_file(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &fs,
+            ConcreteFileVersion::V2_1,
+            FileWriterOptions {
+                data_cache_bytes: Some(128 * 1024),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&file_scheduler)
+            .await
+            .unwrap();
+        assert_eq!(metadata.num_rows, (ROWS * BATCHES) as u64);
+        let props_pages = metadata.column_infos[1].page_infos.len();
+        assert!(
+            props_pages >= BATCHES / 2,
+            "all-null list column buffered {} rows into {props_pages} page(s)",
+            ROWS * BATCHES
+        );
+    }
 }
