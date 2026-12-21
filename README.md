@@ -51,11 +51,11 @@ version bumps and no Rerun git tags — the workspace `version` stays identical 
 ## The model
 
 ```
-        upstream v10.0.0 (tag on upstream)
+        upstream v15.0.0 (tag on upstream)
               │
               ▼
    ┌────────────────────────────────┐
-   │  origin/release-10.0.0         │  ← branch = upstream tag + our patches, in order
+   │  origin/release-15.0.0         │  ← branch = upstream tag + our patches, in order
    │                                │
    │      permanent commits         │
    │               +                │
@@ -84,7 +84,7 @@ they leave on their own.
 
 Every change we carry, as a diff against the upstream release we are on:
 
-<https://github.com/lance-format/lance/compare/v10.0.0...rerun-io:lance:release-10.0.0>
+<https://github.com/lance-format/lance/compare/v15.0.0...rerun-io:lance:release-15.0.0>
 
 The complete set of Rerun-only commits on any release branch is exactly:
 
