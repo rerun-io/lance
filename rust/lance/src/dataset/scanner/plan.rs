@@ -10,9 +10,10 @@
 //! Tests live below and in `dataset/tests/dataset_scanner_plans.rs` and
 //! `dataset/tests/dataset_scanner_read.rs`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef, SortOptions};
@@ -33,7 +34,9 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::datatypes::{Field, OnMissing, Projection};
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
@@ -45,6 +48,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_table::format::Manifest;
 use tracing::instrument;
 
 use crate::datatypes::Schema;
@@ -144,6 +148,49 @@ impl Scanner {
             base_schema,
             fts_document_granularity,
         )?))
+    }
+
+    /// [`Self::filterable_schema_with_fts_granularity`], in both forms, shared by every
+    /// scan of the same manifest.
+    async fn cached_filterable_schema(
+        &self,
+        fts_document_granularity: Option<DocumentGranularity>,
+    ) -> Result<Arc<FilterableSchema>> {
+        let build = || {
+            let lance = self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
+            let arrow = Arc::new(ArrowSchema::from(lance.as_ref()));
+            Ok(FilterableSchema {
+                lance,
+                arrow,
+                manifest: Arc::downgrade(&self.dataset.manifest),
+            })
+        };
+        // The inputs `add_extra_columns` decides on
+        let full_text_search = self.full_text_query.is_some();
+        let key = FilterableSchemaKey {
+            version: self.dataset.manifest.version,
+            distance: self.nearest.is_some() || self.minhash_query.is_some(),
+            batch_nearest: self.is_batch_nearest,
+            full_text_search,
+            doc_index: full_text_search
+                && fts_document_granularity
+                    .map(DocumentGranularity::is_list_element)
+                    .unwrap_or(true),
+        };
+        let cache = &self.dataset.table_state.metadata_cache;
+        let cached = cache
+            .get_or_insert_with_key(key, || async { build() })
+            .await?;
+        if std::ptr::eq(
+            cached.manifest.as_ptr(),
+            Arc::as_ptr(&self.dataset.manifest),
+        ) {
+            return Ok(cached);
+        }
+        // Same version, different manifest: rebuild for this one and keep the newer entry.
+        let rebuilt = Arc::new(build()?);
+        cache.insert_with_key(&key, rebuilt.clone()).await;
+        Ok(rebuilt)
     }
 
     /// This takes the current output, and the user's requested projection, and calculates the
@@ -563,9 +610,11 @@ impl Scanner {
         query_filter: Option<QueryFilter>,
         fts_document_granularity: Option<DocumentGranularity>,
     ) -> Result<FilterPlan> {
-        let filter_schema =
-            self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
-        let planner = Planner::new(Arc::new(filter_schema.as_ref().into()));
+        let filterable = self
+            .cached_filterable_schema(fts_document_granularity)
+            .await?;
+        let filter_schema = &filterable.lance;
+        let planner = Planner::new(filterable.arrow.clone());
 
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
@@ -1203,6 +1252,65 @@ impl Scanner {
             },
         )
         .await
+    }
+}
+
+/// A manifest's filterable schema, as a Lance schema and as the Arrow schema planners take.
+#[derive(Debug)]
+struct FilterableSchema {
+    lance: Arc<Schema>,
+    arrow: Arc<ArrowSchema>,
+    /// Entries only apply to a dataset holding this exact manifest, since a dataset can be
+    /// recreated, or its manifest replaced, at the same version; the key alone cannot tell these
+    /// apart. The `Weak` keeps that address from being reused.
+    manifest: Weak<Manifest>,
+}
+
+impl DeepSizeOf for FilterableSchema {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        // Approximate: the Arrow schema mirrors the Lance one field for field.
+        2 * self.lance.deep_size_of_children(context)
+    }
+}
+
+/// Identifies a filterable schema: the dataset version and the scan options that add columns.
+#[derive(Debug, Clone, Copy)]
+struct FilterableSchemaKey {
+    version: u64,
+    distance: bool,
+    batch_nearest: bool,
+    full_text_search: bool,
+    doc_index: bool,
+}
+
+impl CacheKey for FilterableSchemaKey {
+    type ValueType = FilterableSchema;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!(
+            "filterable_schema/{}/{}{}{}{}",
+            self.version,
+            self.distance as u8,
+            self.batch_nearest as u8,
+            self.full_text_search as u8,
+            self.doc_index as u8
+        ))
+    }
+
+    fn type_name() -> &'static str {
+        "FilterableSchema"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.filterable-schema-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.version);
+        builder.write_bool(self.distance);
+        builder.write_bool(self.batch_nearest);
+        builder.write_bool(self.full_text_search);
+        builder.write_bool(self.doc_index);
     }
 }
 
@@ -2021,5 +2129,66 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_follows_dataset_version() {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int32Array::from_iter_values(0..10))],
+        )
+        .unwrap();
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &test_dir,
+            None,
+        )
+        .await
+        .unwrap();
+        let first_version = dataset.version().version;
+
+        let count = |dataset: Dataset, filter: &'static str| async move {
+            dataset
+                .scan()
+                .filter(filter)?
+                .try_into_batch()
+                .await
+                .map(|b| b.num_rows())
+        };
+        assert_eq!(count(dataset.clone(), "a > 4").await.unwrap(), 5);
+
+        dataset
+            .add_columns(
+                crate::dataset::NewColumnTransform::SqlExpressions(vec![(
+                    "b".into(),
+                    "a * 2".into(),
+                )]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(count(dataset.clone(), "b > 10").await.unwrap(), 4);
+
+        // The earlier version shares the session's cache but must still not know `b`.
+        let earlier = dataset.checkout_version(first_version).await.unwrap();
+        assert!(count(earlier.clone(), "b > 10").await.is_err());
+        assert_eq!(count(earlier.clone(), "a > 4").await.unwrap(), 5);
+
+        // Scans of the same manifest share one cached schema.
+        let first = earlier.scan().cached_filterable_schema(None).await.unwrap();
+        let second = earlier.scan().cached_filterable_schema(None).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // A manifest swapped in without changing its location is not served the old entry.
+        let mut swapped = earlier.clone();
+        swapped.manifest = dataset.manifest.clone();
+        assert_eq!(count(swapped, "b > 10").await.unwrap(), 4);
     }
 }

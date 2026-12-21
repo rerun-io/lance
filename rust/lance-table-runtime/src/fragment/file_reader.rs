@@ -7,7 +7,7 @@ mod v2;
 #[doc(hidden)]
 pub use v1::V1FragmentReader;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -113,9 +113,7 @@ struct FileOpenState {
     /// File format version.
     file_major_version: u32,
     file_minor_version: u32,
-    /// The table schema restricted to the fields the file holds.
-    data_file_schema: Arc<Schema>,
-    /// `data_file_schema` further restricted to the read projection.
+    /// The table schema restricted to the fields the file holds and the read projection.
     schema_per_file: Arc<Schema>,
     /// Field id to physical column index in the file, for every field that has a column.
     field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
@@ -303,10 +301,12 @@ impl FileFragment {
         }
 
         let full_schema = self.table.schema();
-        let data_file_schema = Arc::new(data_file.schema(full_schema));
         let projection = projection.unwrap_or(full_schema);
-        let schema_per_file =
-            Arc::new(data_file_projection(projection, data_file_schema.as_ref())?);
+        // Only the top-level fields the projection can match are needed to build
+        // the file's schema; building it from all of them clones every field the
+        // file stores.
+        let file_schema = data_file.schema(&matchable_schema(full_schema, data_file, projection));
+        let schema_per_file = Arc::new(data_file_projection(projection, &file_schema)?);
         let field_id_to_column_idx = Arc::new(BTreeMap::from_iter(
             data_file
                 .fields
@@ -347,7 +347,6 @@ impl FileFragment {
             column_indices: data_file.column_indices.clone(),
             file_major_version: data_file.file_major_version,
             file_minor_version: data_file.file_minor_version,
-            data_file_schema,
             schema_per_file,
             field_id_to_column_idx,
             layout_projection,
@@ -488,10 +487,7 @@ impl FileFragment {
                     .iter()
                     .filter(|column_index| **column_index >= 0)
                     .count();
-        let known_schema = self
-            .metadata
-            .physical_rows
-            .map(|num_rows| (open_state.data_file_schema.clone(), num_rows as u64));
+        let physical_rows = self.metadata.physical_rows;
 
         let encodings_io = Arc::new(
             LanceEncodingsIo::new(file_scheduler.clone())
@@ -503,7 +499,14 @@ impl FileFragment {
             prefer_indexed,
             || async {
                 let metadata_index = self
-                    .get_file_metadata_index(&file_scheduler, known_schema.clone())
+                    .get_file_metadata_index_with(&file_scheduler, || {
+                        physical_rows.map(|num_rows| {
+                            (
+                                Arc::new(data_file.schema(self.table.schema())),
+                                num_rows as u64,
+                            )
+                        })
+                    })
                     .await?;
                 if (reader_projection.column_indices.len() as u32).saturating_mul(4)
                     >= metadata_index.num_columns()
@@ -687,12 +690,22 @@ impl FileFragment {
         file_scheduler: &FileScheduler,
         known_schema: Option<(Arc<Schema>, u64)>,
     ) -> Result<Arc<FileMetadataIndex>> {
+        self.get_file_metadata_index_with(file_scheduler, || known_schema)
+            .await
+    }
+
+    /// Like [`Self::get_file_metadata_index`], but only builds the known schema on a cache miss.
+    async fn get_file_metadata_index_with(
+        &self,
+        file_scheduler: &FileScheduler,
+        known_schema: impl FnOnce() -> Option<(Arc<Schema>, u64)> + Send,
+    ) -> Result<Arc<FileMetadataIndex>> {
         let path = file_scheduler.reader().path();
         let cache = self.table.state.metadata_cache.file_metadata_cache(path);
 
         let metadata_index = cache
             .get_or_insert_with_key(FileMetadataIndexCacheKey, || async {
-                let metadata_index = if let Some((file_schema, num_rows)) = known_schema {
+                let metadata_index = if let Some((file_schema, num_rows)) = known_schema() {
                     lance_file::reader::FileReader::read_metadata_index_with_schema(
                         file_scheduler,
                         file_schema,
@@ -823,6 +836,42 @@ impl GenericFileReader for NullReader {
     }
 }
 
+/// The top-level fields of `full_schema` that `data_file` holds and that
+/// `projection` can match by name. [`DataFile::schema`] projects each top-level
+/// field on its own and [`data_file_projection`] drops the file's top-level
+/// fields the projection does not name, so building the file schema from these
+/// fields gives the same result as building it from the whole table schema,
+/// without cloning the fields the read discards.
+fn matchable_schema(full_schema: &Schema, data_file: &DataFile, projection: &Schema) -> Schema {
+    fn in_file(field: &lance_core::datatypes::Field, file_ids: &HashSet<i32>) -> bool {
+        file_ids.contains(&field.id) || field.children.iter().any(|c| in_file(c, file_ids))
+    }
+    let file_ids: HashSet<i32> = data_file.fields.iter().copied().collect();
+    let projected_names: HashSet<&str> = projection
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    Schema {
+        fields: full_schema
+            .fields
+            .iter()
+            .filter(|field| in_file(field, &file_ids))
+            .filter(|field| {
+                // `Schema::field` parses its argument as a field path; a name without quotes or
+                // dots is a single segment, matched exactly against top-level names.
+                if field.name.contains(['.', '`']) {
+                    projection.field(&field.name).is_some()
+                } else {
+                    projected_names.contains(field.name.as_str())
+                }
+            })
+            .cloned()
+            .collect(),
+        metadata: HashMap::new(),
+    }
+}
+
 /// `projection` intersected with a data file's schema. A nested field none of
 /// whose projected children are in the file keeps one file leaf, which still
 /// carries its validity and offsets; the final projection drops it.
@@ -935,8 +984,7 @@ mod tests {
     }
 
     fn same_state(a: &FileOpenState, b: &FileOpenState) -> bool {
-        a.data_file_schema == b.data_file_schema
-            && a.schema_per_file == b.schema_per_file
+        a.schema_per_file == b.schema_per_file
             && a.field_id_to_column_idx == b.field_id_to_column_idx
             && a.layout_projection == b.layout_projection
     }
@@ -1071,5 +1119,96 @@ mod tests {
             .file_open_state(&data_file, Some(projection.as_ref()), &config)
             .unwrap();
         assert_eq!(cache.num_entries(), 0);
+    }
+
+    #[test]
+    fn test_data_file_projection_matches_full_intersection() {
+        use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+
+        let nested = ArrowField::new(
+            "nested",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("x", DataType::Int32, true),
+                    ArrowField::new("y", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            true,
+        );
+        let list = ArrowField::new(
+            "list",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+            true,
+        );
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Utf8, true),
+            nested,
+            list,
+            ArrowField::new("c", DataType::Float64, true),
+            ArrowField::new("`a`", DataType::Int64, true),
+            ArrowField::new("", DataType::Int64, true),
+        ]);
+        let full = Schema::try_from(&arrow_schema).unwrap();
+        let top = |name: &str| full.fields.iter().find(|f| f.name == name).unwrap();
+        let ids = |name: &str| {
+            let mut ids = vec![top(name).id];
+            ids.extend(top(name).children.iter().map(|child| child.id));
+            ids
+        };
+
+        // Data files store all, part of, or none of the struct; the list; a quoted name; and a
+        // field id the dataset no longer has.
+        let mut partial_struct = vec![top("nested").id, top("nested").children[0].id];
+        partial_struct.extend([top("a").id, top("c").id, 1_000]);
+        let file_fields = [
+            partial_struct,
+            [ids("a"), ids("nested"), ids("list")].concat(),
+            [ids("b"), ids("list"), ids("`a`"), ids("")].concat(),
+            vec![],
+        ];
+        let data_files = [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1]
+            .into_iter()
+            .flat_map(|version| {
+                file_fields.iter().map(move |fields| {
+                    let columns = (0..fields.len() as i32).collect();
+                    DataFile::new("f.lance", fields.clone(), columns, version, None, None)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let projections = [
+            full.project(&["a"]).unwrap(),
+            full.project(&["c", "a"]).unwrap(),
+            full.project(&["b", "list"]).unwrap(),
+            full.project(&["nested"]).unwrap(),
+            full.project(&["nested.y", "c"]).unwrap(),
+            full.project_by_ids(&[top("`a`").id], false),
+            full.clone(),
+            Schema::default(),
+        ];
+        for data_file in &data_files {
+            for projection in &projections {
+                let expected = data_file_projection(projection, &data_file.schema(&full));
+                let actual = data_file_projection(
+                    projection,
+                    &data_file.schema(&matchable_schema(&full, data_file, projection)),
+                );
+                match (expected, actual) {
+                    (Ok(expected), Ok(actual)) => assert_eq!(
+                        actual, expected,
+                        "projection {projection:?}, data file {:?}",
+                        data_file.fields
+                    ),
+                    (Err(_), Err(_)) => {}
+                    (expected, actual) => panic!(
+                        "projection {projection:?}, data file {:?}: expected {expected:?}, got \
+                         {actual:?}",
+                        data_file.fields
+                    ),
+                }
+            }
+        }
     }
 }
