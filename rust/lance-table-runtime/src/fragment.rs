@@ -35,9 +35,9 @@ use crate::io::deletion::read_table_deletion_file;
 pub(crate) use columns::discard_staged_file;
 #[doc(hidden)]
 pub use columns::{duplicate_field_path, relax_nullability, validate_write_version};
-pub use file_reader::GenericFileReader;
 #[doc(hidden)]
 pub use file_reader::V1FragmentReader;
+pub use file_reader::{FragmentOpenCache, GenericFileReader};
 pub use read_config::{BaseSchedulers, FragReadConfig};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;

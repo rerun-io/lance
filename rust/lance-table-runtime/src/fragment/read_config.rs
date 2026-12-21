@@ -8,6 +8,8 @@ use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 
+use super::file_reader::FragmentOpenCache;
+
 /// A per-scan cache of `ScanScheduler`s for non-default bases.
 ///
 /// Files that live on an additional base (e.g. shallow clones) each need a
@@ -124,6 +126,8 @@ pub struct FragReadConfig {
     /// loaded and deleted rows come back with their stored values. Only for a
     /// caller that knows the rows it asks for are live.
     pub ignore_deletions: bool,
+    /// Reader-open state shared by the fragments of one scan.
+    pub open_cache: Option<Arc<FragmentOpenCache>>,
 }
 
 impl FragReadConfig {
@@ -204,6 +208,11 @@ impl FragReadConfig {
 
     pub fn with_base_schedulers(mut self, value: BaseSchedulers) -> Self {
         self.base_schedulers = Some(value);
+        self
+    }
+
+    pub fn with_open_cache(mut self, value: Arc<FragmentOpenCache>) -> Self {
+        self.open_cache = Some(value);
         self
     }
 }
